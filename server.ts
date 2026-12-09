@@ -698,7 +698,7 @@ app.post(
       }
       if (rawUnit !== undefined && rawUnit !== null && String(rawUnit).trim() !== '' && !unit) {
         return res.status(400).json({
-          error: 'Invalid unit. Allowed units: kg, sheets, pcs, liters, meters, qty.',
+          error: 'Invalid unit. Allowed units: kg, sheets, rods, pcs, liters, meters, qty.',
         });
       }
       const movementDate = dateStr ? new Date(dateStr) : new Date();

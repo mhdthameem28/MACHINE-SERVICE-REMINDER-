@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, asc, desc, eq, gt, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, ne, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   auditLog,
@@ -21,6 +21,7 @@ import {
   MATERIAL_UNITS,
   normalizeMaterialUnit,
   normalizeReceiveUnit,
+  resolveCanonicalUnit,
 } from '../lib/units.ts';
 
 export class DomainError extends Error {
@@ -336,6 +337,60 @@ async function generateNextBatchId(tx: DbExecutor, refDate: Date): Promise<strin
   return `${prefix}${String(nextSeq).padStart(4, '0')}`;
 }
 
+async function assertBatchNumberUnique(
+  tx: DbExecutor,
+  batchNumber: string,
+  excludeBatchId?: string
+): Promise<void> {
+  const trimmed = batchNumber.trim();
+  if (!trimmed) return;
+  const lower = trimmed.toLowerCase();
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtext(${`batchno:${lower}`}))`
+  );
+  const dup = await tx
+    .select({ id: batches.id })
+    .from(batches)
+    .where(
+      excludeBatchId
+        ? and(
+            ne(batches.id, excludeBatchId),
+            sql`${batches.batchNumber} IS NOT NULL AND lower(trim(${batches.batchNumber})) = ${lower}`
+          )
+        : sql`${batches.batchNumber} IS NOT NULL AND lower(trim(${batches.batchNumber})) = ${lower}`
+    )
+    .limit(1);
+  if (dup.length > 0) {
+    throw new DomainError(
+      `Duplicate batch number "${trimmed}". A batch with this number (${dup[0].id}) already exists.`,
+      409
+    );
+  }
+}
+
+async function generateUniqueChildBatchNumber(
+  tx: DbExecutor,
+  baseBatchNumber: string,
+  fallbackBatchId: string
+): Promise<string> {
+  const trimmedBase = baseBatchNumber.trim() || fallbackBatchId;
+  for (let suffix = 1; suffix <= 99; suffix += 1) {
+    const candidate = `${trimmedBase}-R${suffix}`.slice(0, 100);
+    const lower = candidate.toLowerCase();
+    const existing = await tx
+      .select({ id: batches.id })
+      .from(batches)
+      .where(
+        sql`${batches.batchNumber} IS NOT NULL AND lower(trim(${batches.batchNumber})) = ${lower}`
+      )
+      .limit(1);
+    if (existing.length === 0) {
+      return candidate;
+    }
+  }
+  return fallbackBatchId;
+}
+
 export async function receiveStock(params: {
   materialId: number;
   quantity: number;
@@ -358,7 +413,7 @@ export async function receiveStock(params: {
     const normalized = normalizeReceiveUnit(params.unit);
     if (!normalized) {
       throw new DomainError(
-        'Invalid unit selected. Allowed units: kg, sheets, pcs, liters, meters, qty.'
+        'Invalid unit selected. Allowed units: kg, sheets, rods, pcs, liters, meters, qty.'
       );
     }
     requestedUnit = normalized;
@@ -419,6 +474,16 @@ export async function receiveStock(params: {
       if (!material || !material.active) {
         throw new DomainError('Selected material is inactive or does not exist.', 404);
       }
+
+      const unitResolution = resolveCanonicalUnit(
+        requestedUnit,
+        material.unit,
+        `${material.code} (${material.name})`
+      );
+      if (!unitResolution.ok) {
+        throw new DomainError(unitResolution.error, 400);
+      }
+      const canonicalMaterialUnit = unitResolution.unit;
 
       // Duplicate custom batch number protection on new receipts
       if (trimmedBatchNumber) {
@@ -503,7 +568,7 @@ export async function receiveStock(params: {
       const batchId = await generateNextBatchId(tx, now);
       const effectiveBatchNumber = trimmedBatchNumber || batchId;
       const targetStage = params.sendToLaserCutting ? stage2 : stage1;
-      const effectiveUnit = requestedUnit ?? material.unit;
+      const effectiveUnit = canonicalMaterialUnit;
 
       const [createdBatch] = await tx
         .insert(batches)
@@ -721,6 +786,53 @@ export async function adjustStock(params: {
         throw new DomainError('Selected material is inactive or does not exist.', 404);
       }
 
+      const trimmedReason = params.reason.trim();
+      const trimmedNote = params.note?.trim() || null;
+
+      if (!params.idempotencyKey?.trim()) {
+        // Fallback protection against rapid accidental double-POSTs without Idempotency-Key
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${`adjust_dup:${params.userId}:${material.id}`}))`
+        );
+        const recentCutoff = new Date(Date.now() - 3000);
+        const recentDuplicates = await tx
+          .select({
+            id: stockMovements.id,
+            batchId: stockMovements.batchId,
+          })
+          .from(stockMovements)
+          .where(
+            and(
+              eq(stockMovements.materialId, material.id),
+              eq(stockMovements.type, 'adjustment'),
+              eq(stockMovements.userId, params.userId),
+              eq(stockMovements.quantity, params.quantity),
+              sql`${stockMovements.reason} IS NOT DISTINCT FROM ${trimmedReason}`,
+              eq(stockMovements.movementDate, params.movementDate),
+              sql`${stockMovements.createdAt} >= ${recentCutoff}`,
+              sql`${stockMovements.note} IS NOT DISTINCT FROM ${trimmedNote}`
+            )
+          )
+          .limit(1);
+
+        if (recentDuplicates.length > 0) {
+          const dupRef = recentDuplicates[0].batchId
+            ? `${recentDuplicates[0].batchId}`
+            : `#${recentDuplicates[0].id}`;
+          throw new DomainError(
+            `Duplicate stock adjustment prevented. An identical adjustment (${dupRef}) was just recorded.`,
+            409
+          );
+        }
+      }
+
+      const activeStages = await tx
+        .select()
+        .from(stages)
+        .where(eq(stages.active, true))
+        .orderBy(asc(stages.sequence), asc(stages.id));
+      const stage1 = activeStages[0] ?? null;
+
       const ledger = await getMaterialStockSummary(tx, material.id);
       const projected = Number((ledger.currentStock + params.quantity).toFixed(4));
       if (projected < 0) {
@@ -730,6 +842,90 @@ export async function adjustStock(params: {
       }
 
       const now = new Date();
+      let linkedBatchId: string | null = null;
+
+      if (params.quantity > 0) {
+        if (!stage1) {
+          throw new DomainError(
+            'Cannot add raw material stock adjustment because no active Stage 01 is configured.'
+          );
+        }
+        const adjQty = Number(params.quantity.toFixed(4));
+        linkedBatchId = await generateNextBatchId(tx, now);
+        const adjBatchNote = `Stock Adjustment (+${adjQty} ${material.unit}): ${trimmedReason}${
+          trimmedNote ? ` · ${trimmedNote}` : ''
+        }`;
+
+        await tx.insert(batches).values({
+          id: linkedBatchId,
+          batchNumber: linkedBatchId,
+          materialId: material.id,
+          currentStageId: stage1.id,
+          quantity: adjQty,
+          unit: material.unit,
+          partName: null,
+          piecesQuantity: null,
+          note: adjBatchNote,
+          createdAt: now,
+          createdBy: params.userId,
+        });
+
+        await tx.insert(batchStageHistory).values({
+          batchId: linkedBatchId,
+          batchNumber: linkedBatchId,
+          stageId: stage1.id,
+          qtyIn: null,
+          qtyRejected: 0,
+          qtyOut: null,
+          rejectionReason: null,
+          movedAt: now,
+          movedBy: params.userId,
+          note: adjBatchNote,
+        });
+      } else if (stage1) {
+        const stage1Batches = await tx
+          .select()
+          .from(batches)
+          .where(
+            and(
+              eq(batches.materialId, material.id),
+              eq(batches.currentStageId, stage1.id),
+              gt(batches.quantity, 0)
+            )
+          )
+          .orderBy(asc(batches.createdAt), asc(batches.id))
+          .for('update');
+
+        let remainingToDeduct = Number(Math.abs(params.quantity).toFixed(4));
+        for (const sb of stage1Batches) {
+          if (remainingToDeduct <= 1e-6) break;
+          const take = Number(Math.min(sb.quantity, remainingToDeduct).toFixed(4));
+          if (take <= 0) continue;
+          if (!linkedBatchId) linkedBatchId = sb.id;
+
+          const newBatchQty = Number(Math.max(0, sb.quantity - take).toFixed(4));
+          await tx
+            .update(batches)
+            .set({ quantity: newBatchQty })
+            .where(eq(batches.id, sb.id));
+
+          await tx.insert(batchStageHistory).values({
+            batchId: sb.id,
+            batchNumber: sb.batchNumber?.trim() || sb.id,
+            stageId: stage1.id,
+            qtyIn: null,
+            qtyRejected: 0,
+            qtyOut: null,
+            rejectionReason: null,
+            movedAt: now,
+            movedBy: params.userId,
+            note: `Stock Adjustment (-${take} ${material.unit}): ${trimmedReason} · Stage 01 balance ${sb.quantity} → ${newBatchQty} ${material.unit}`,
+          });
+
+          remainingToDeduct = Number(Math.max(0, remainingToDeduct - take).toFixed(4));
+        }
+      }
+
       const [movement] = await tx
         .insert(stockMovements)
         .values({
@@ -737,13 +933,13 @@ export async function adjustStock(params: {
           type: 'adjustment',
           quantity: params.quantity,
           unit: material.unit,
-          batchId: null,
+          batchId: linkedBatchId,
           isOpening: false,
-          reason: params.reason.trim(),
+          reason: trimmedReason,
           movementDate: params.movementDate,
           createdAt: now,
           userId: params.userId,
-          note: params.note?.trim() || null,
+          note: trimmedNote,
         })
         .returning();
 
@@ -754,10 +950,11 @@ export async function adjustStock(params: {
         entityId: String(movement.id),
         details: JSON.stringify({
           materialCode: material.code,
+          batchId: linkedBatchId,
           previousStock: ledger.currentStock,
           adjustment: params.quantity,
           newStock: projected,
-          reason: params.reason.trim(),
+          reason: trimmedReason,
         }),
         timestamp: now,
       });
@@ -766,11 +963,13 @@ export async function adjustStock(params: {
 
       await finalizeIdempotencyKey(tx, idempotencyRecordId, {
         movementId: movement.id,
+        batchId: linkedBatchId,
         currentStock: reorderOutcome.currentStock,
       });
 
       return {
         movement,
+        batchId: linkedBatchId,
         material,
         previousStock: ledger.currentStock,
         currentStock: reorderOutcome.currentStock,
@@ -926,6 +1125,12 @@ export async function advanceBatch(params: {
         throw new DomainError('Batch number must be 100 characters or fewer.');
       }
       const nextBatchNumber = requestedBatchNumber || previousBatchNumber;
+      if (
+        requestedBatchNumber &&
+        nextBatchNumber.toLowerCase() !== previousBatchNumber.toLowerCase()
+      ) {
+        await assertBatchNumberUnique(tx, nextBatchNumber, batch.id);
+      }
 
       if (isTransitionFromRawToCutting) {
         const trimmedPartName = params.partName?.trim() || '';
@@ -986,7 +1191,16 @@ export async function advanceBatch(params: {
         let remainingBatch: typeof updatedBatch | null = null;
         if (remainingQty > 0) {
           const splitBatchId = await generateNextBatchId(tx, now);
-          const splitBatchNumber = batch.batchNumber?.trim() || splitBatchId;
+          const originalCustomNumber = batch.batchNumber?.trim();
+          const splitBatchNumber =
+            originalCustomNumber &&
+            originalCustomNumber.toLowerCase() !== nextBatchNumber.toLowerCase()
+              ? originalCustomNumber
+              : await generateUniqueChildBatchNumber(
+                  tx,
+                  originalCustomNumber || batch.id,
+                  splitBatchId
+                );
           const splitNote = `Remaining balance split from ${batch.id}${
             batch.note ? ` (${batch.note})` : ''
           }`;
@@ -1231,12 +1445,27 @@ export async function advanceBatch(params: {
         ? trimmedMachiningIncharge
         : null;
 
+      const remainingPieces =
+        batch.piecesQuantity !== null && rawProcessed < batch.piecesQuantity
+          ? batch.piecesQuantity - rawProcessed
+          : 0;
+
+      const movedRawQty =
+        remainingPieces > 0 && batch.piecesQuantity && batch.piecesQuantity > 0
+          ? Number(((batch.quantity * rawProcessed) / batch.piecesQuantity).toFixed(4))
+          : batch.quantity;
+      const remainingRawQty =
+        remainingPieces > 0
+          ? Number(Math.max(0, batch.quantity - movedRawQty).toFixed(4))
+          : 0;
+
       const [updatedBatch] = await tx
         .update(batches)
         .set({
           currentStageId: nextStage.id,
           batchNumber: nextBatchNumber,
           piecesQuantity: goodQty,
+          quantity: movedRawQty,
           ...(isBendingTransition
             ? { bendingInchargeName: trimmedBendingIncharge }
             : {}),
@@ -1247,12 +1476,67 @@ export async function advanceBatch(params: {
         .where(eq(batches.id, batch.id))
         .returning();
 
+      let remainingBatch: typeof updatedBatch | null = null;
+      if (remainingPieces > 0) {
+        const splitBatchId = await generateNextBatchId(tx, now);
+        const splitBatchNumber =
+          previousBatchNumber.toLowerCase() !== nextBatchNumber.toLowerCase()
+            ? previousBatchNumber
+            : await generateUniqueChildBatchNumber(tx, previousBatchNumber, splitBatchId);
+        const splitNote = `Remaining piece balance split from ${batch.id}${
+          batch.note ? ` (${batch.note})` : ''
+        }`;
+
+        const [insertedSplit] = await tx
+          .insert(batches)
+          .values({
+            id: splitBatchId,
+            batchNumber: splitBatchNumber,
+            materialId: batch.materialId,
+            currentStageId: currentStage.id,
+            quantity: remainingRawQty,
+            unit: batchUnit || null,
+            partName: assignedPartName,
+            piecesQuantity: remainingPieces,
+            supplierName: batch.supplierName,
+            invoiceNumber: batch.invoiceNumber,
+            invoiceDate: batch.invoiceDate,
+            bendingInchargeName: batch.bendingInchargeName,
+            machiningInchargeName: batch.machiningInchargeName,
+            note: splitNote,
+            createdAt: now,
+            createdBy: params.userId,
+          })
+          .returning();
+        remainingBatch = insertedSplit;
+
+        await tx.insert(batchStageHistory).values({
+          batchId: splitBatchId,
+          batchNumber: splitBatchNumber,
+          stageId: currentStage.id,
+          qtyIn: remainingPieces,
+          qtyRejected: 0,
+          qtyOut: null,
+          rejectionReason: null,
+          movedAt: now,
+          movedBy: params.userId,
+          supplierName: batch.supplierName,
+          invoiceNumber: batch.invoiceNumber,
+          invoiceDate: batch.invoiceDate,
+          note: `Remaining ${remainingPieces} unprocessed pcs retained in ${currentStage.name} after processing ${rawProcessed} pcs from ${batch.id}`,
+        });
+      }
+
       const qtySummary =
         rawRejected > 0
           ? `Processed: ${rawProcessed}, Rejected: ${rawRejected}${
               trimmedReason ? ` (${trimmedReason})` : ''
-            }, Good Out: ${goodQty} pcs`
-          : `Processed: ${rawProcessed}, Good Out: ${goodQty} pcs`;
+            }, Good Out: ${goodQty} pcs${
+              remainingBatch ? `, Remaining: ${remainingPieces} pcs (${remainingBatch.id})` : ''
+            }`
+          : `Processed: ${rawProcessed}, Good Out: ${goodQty} pcs${
+              remainingBatch ? `, Remaining: ${remainingPieces} pcs (${remainingBatch.id})` : ''
+            }`;
 
       const historyNote = customNote
         ? `${customNote} · ${qtySummary}`
@@ -1298,11 +1582,13 @@ export async function advanceBatch(params: {
           previousBatchNumber,
           batchNumber: nextBatchNumber,
           materialCode: material?.code,
-          quantity: batch.quantity,
+          quantity: movedRawQty,
           partName: assignedPartName,
           quantityProcessed: rawProcessed,
           quantityRejected: rawRejected,
           goodQuantity: goodQty,
+          remainingPieces,
+          remainingBatchId: remainingBatch?.id ?? null,
           rejectionReason: trimmedReason,
           ...(isBendingTransition
             ? { bendingInchargeName: trimmedBendingIncharge }
@@ -1325,8 +1611,10 @@ export async function advanceBatch(params: {
       const partSummary = assignedPartName
         ? ` · Part: ${assignedPartName} (${goodQty} good pcs${
             rawRejected > 0 ? `, ${rawRejected} rejected` : ''
-          })`
-        : ` (${goodQty} good pcs${rawRejected > 0 ? `, ${rawRejected} rejected` : ''})`;
+          }${remainingBatch ? `, ${remainingPieces} remaining` : ''})`
+        : ` (${goodQty} good pcs${rawRejected > 0 ? `, ${rawRejected} rejected` : ''}${
+            remainingBatch ? `, ${remainingPieces} remaining` : ''
+          })`;
 
       if (targetUsers.length > 0) {
         await tx.insert(notifications).values(
@@ -1334,7 +1622,7 @@ export async function advanceBatch(params: {
             userId: u.id,
             type: 'stage_advanced',
             title: `Stage Completed: ${batch.id} → ${nextStage.name}`,
-            message: `Batch ${batch.id} (${batch.quantity} ${material?.unit ?? ''} ${material?.name ?? ''}${partSummary}) moved from ${currentStage.name} to ${nextStage.name}.`,
+            message: `Batch ${batch.id} (${movedRawQty} ${material?.unit ?? ''} ${material?.name ?? ''}${partSummary}) moved from ${currentStage.name} to ${nextStage.name}.`,
             entityType: 'batch',
             entityId: batch.id,
             emailSent: false,
@@ -1350,16 +1638,19 @@ export async function advanceBatch(params: {
         toStage: nextStage.name,
         goodQuantity: goodQty,
         quantityRejected: rawRejected,
+        remainingPieces,
+        remainingBatchId: remainingBatch?.id ?? null,
       });
 
       return {
         batch: updatedBatch,
-        remainingBatch: null,
+        remainingBatch,
         fromStage: currentStage,
         toStage: nextStage,
         material,
         issuedQuantity: null,
         remainingQuantity: 0,
+        remainingPieces,
         quantityProcessed: rawProcessed,
         quantityRejected: rawRejected,
         goodQuantity: goodQty,
@@ -1459,6 +1750,10 @@ export async function updateStageBatchNumber(params: {
       const now = new Date();
       const previousBatchNumber =
         existingHistory?.batchNumber?.trim() || batch.batchNumber?.trim() || batch.id;
+
+      if (trimmedBatchNumber.toLowerCase() !== previousBatchNumber.toLowerCase()) {
+        await assertBatchNumberUnique(tx, trimmedBatchNumber, batch.id);
+      }
 
       if (existingHistory) {
         const nextNote = trimmedNote
@@ -2143,7 +2438,7 @@ export async function bulkUpdateStockFromUpload(params: {
 
     let nextBatchSeq = 1;
     const existingBatchNumbersLower = new Set<string>();
-    if (params.movementType === 'receipt' && stage1) {
+    if (stage1) {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('generate_batch_id'))`);
       const [existingBatch, allBatchNumbers] = await Promise.all([
         tx
@@ -2255,8 +2550,22 @@ export async function bulkUpdateStockFromUpload(params: {
       const rowNote = rawRow.note?.trim() || 'Bulk Stock Update Upload';
 
       if (matchedMaterial) {
+        const unitCheck = resolveCanonicalUnit(
+          rawUnit || undefined,
+          matchedMaterial.unit,
+          matchedMaterial.code
+        );
+        if (!unitCheck.ok) {
+          skippedRows.push({
+            rowNumber,
+            itemCode: matchedMaterial.code,
+            reason: `Skipped: ${unitCheck.error}`,
+          });
+          continue;
+        }
+
         const summary = await getMaterialStockSummary(tx, matchedMaterial.id);
-        const effectiveUnit = normalizedUnit ?? matchedMaterial.unit;
+        const effectiveUnit = unitCheck.unit;
 
         if (params.movementType === 'adjustment') {
           const projected = Number((summary.currentStock + qty).toFixed(4));
@@ -2278,7 +2587,7 @@ export async function bulkUpdateStockFromUpload(params: {
 
         const isOpening =
           params.movementType === 'receipt' && summary.movementCount === 0;
-        let createdBatchId: string | null = null;
+        let linkedBatchId: string | null = null;
 
         if (params.movementType === 'receipt' && stage1) {
           const customRowBatchNo = rawRow.batchNumber?.trim() || '';
@@ -2294,13 +2603,13 @@ export async function bulkUpdateStockFromUpload(params: {
             }
             existingBatchNumbersLower.add(lowerRowBatchNo);
           }
-          createdBatchId = `${batchPrefix}${String(nextBatchSeq).padStart(4, '0')}`;
-          const rowBatchNumber = customRowBatchNo || createdBatchId;
+          linkedBatchId = `${batchPrefix}${String(nextBatchSeq).padStart(4, '0')}`;
+          const rowBatchNumber = customRowBatchNo || linkedBatchId;
           nextBatchSeq += 1;
           createdBatchesCount += 1;
 
           await tx.insert(batches).values({
-            id: createdBatchId,
+            id: linkedBatchId,
             batchNumber: rowBatchNumber,
             materialId: matchedMaterial.id,
             currentStageId: stage1.id,
@@ -2316,7 +2625,7 @@ export async function bulkUpdateStockFromUpload(params: {
           });
 
           await tx.insert(batchStageHistory).values({
-            batchId: createdBatchId,
+            batchId: linkedBatchId,
             batchNumber: rowBatchNumber,
             stageId: stage1.id,
             qtyIn: null,
@@ -2330,6 +2639,90 @@ export async function bulkUpdateStockFromUpload(params: {
             invoiceDate: rawRow.invoiceDate?.trim() || null,
             note: rowNote,
           });
+        } else if (params.movementType === 'adjustment') {
+          if (qty > 0) {
+            if (!stage1) {
+              throw new DomainError(
+                'Cannot create adjustment batch for Raw Materials because no active production stage is configured.'
+              );
+            }
+            const adjQty = Number(qty.toFixed(4));
+            linkedBatchId = `${batchPrefix}${String(nextBatchSeq).padStart(4, '0')}`;
+            nextBatchSeq += 1;
+            createdBatchesCount += 1;
+            const adjNote = `Bulk Adjustment (+${adjQty} ${effectiveUnit}): ${rowNote}`;
+
+            await tx.insert(batches).values({
+              id: linkedBatchId,
+              batchNumber: linkedBatchId,
+              materialId: matchedMaterial.id,
+              currentStageId: stage1.id,
+              quantity: adjQty,
+              unit: effectiveUnit,
+              partName: null,
+              piecesQuantity: null,
+              note: adjNote,
+              createdAt: now,
+              createdBy: params.userId,
+            });
+
+            await tx.insert(batchStageHistory).values({
+              batchId: linkedBatchId,
+              batchNumber: linkedBatchId,
+              stageId: stage1.id,
+              qtyIn: null,
+              qtyRejected: 0,
+              qtyOut: null,
+              rejectionReason: null,
+              movedAt: now,
+              movedBy: params.userId,
+              note: adjNote,
+            });
+          } else if (stage1) {
+            const stage1Batches = await tx
+              .select()
+              .from(batches)
+              .where(
+                and(
+                  eq(batches.materialId, matchedMaterial.id),
+                  eq(batches.currentStageId, stage1.id),
+                  gt(batches.quantity, 0)
+                )
+              )
+              .orderBy(asc(batches.createdAt), asc(batches.id))
+              .for('update');
+
+            let remainingToDeduct = Number(Math.abs(qty).toFixed(4));
+            for (const sb of stage1Batches) {
+              if (remainingToDeduct <= 1e-6) break;
+              const take = Number(Math.min(sb.quantity, remainingToDeduct).toFixed(4));
+              if (take <= 0) continue;
+              if (!linkedBatchId) linkedBatchId = sb.id;
+
+              const newBatchQty = Number(Math.max(0, sb.quantity - take).toFixed(4));
+              await tx
+                .update(batches)
+                .set({ quantity: newBatchQty })
+                .where(eq(batches.id, sb.id));
+
+              await tx.insert(batchStageHistory).values({
+                batchId: sb.id,
+                batchNumber: sb.batchNumber?.trim() || sb.id,
+                stageId: stage1.id,
+                qtyIn: null,
+                qtyRejected: 0,
+                qtyOut: null,
+                rejectionReason: null,
+                movedAt: now,
+                movedBy: params.userId,
+                note: `Bulk Adjustment (-${take} ${effectiveUnit}): ${rowNote} · Stage 01 balance ${sb.quantity} → ${newBatchQty} ${effectiveUnit}`,
+              });
+
+              remainingToDeduct = Number(
+                Math.max(0, remainingToDeduct - take).toFixed(4)
+              );
+            }
+          }
         }
 
         await tx.insert(stockMovements).values({
@@ -2337,7 +2730,7 @@ export async function bulkUpdateStockFromUpload(params: {
           type: params.movementType,
           quantity: qty,
           unit: effectiveUnit,
-          batchId: createdBatchId,
+          batchId: linkedBatchId,
           isOpening,
           reason:
             params.movementType === 'receipt'
@@ -2375,11 +2768,25 @@ export async function bulkUpdateStockFromUpload(params: {
           quantity: qty,
           unit: effectiveUnit,
           newStock: alertOutcome.currentStock,
-          batchId: createdBatchId,
+          batchId: linkedBatchId,
         });
       } else if (matchedPart) {
+        const partUnitCheck = resolveCanonicalUnit(
+          rawUnit || undefined,
+          matchedPart.unit,
+          matchedPart.code
+        );
+        if (!partUnitCheck.ok) {
+          skippedRows.push({
+            rowNumber,
+            itemCode: matchedPart.code,
+            reason: `Skipped: ${partUnitCheck.error}`,
+          });
+          continue;
+        }
+
         const summary = await getPartStockSummary(tx, matchedPart.id);
-        const effectiveUnit = normalizedUnit ?? matchedPart.unit;
+        const effectiveUnit = partUnitCheck.unit;
 
         if (params.movementType === 'adjustment') {
           const projected = Number((summary.currentStock + qty).toFixed(4));

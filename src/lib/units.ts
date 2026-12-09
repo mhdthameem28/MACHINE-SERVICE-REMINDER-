@@ -12,6 +12,7 @@ export type MaterialUnit = (typeof MATERIAL_UNITS)[number];
 export const RECEIVE_STOCK_UNITS = [
   'kg',
   'sheets',
+  'rods',
   'pcs',
   'liters',
   'meters',
@@ -71,3 +72,32 @@ export function normalizeReceiveUnit(raw: unknown): string | null {
   if (ALLOWED_MOVEMENT_UNITS.has(cleaned)) return cleaned;
   return UNIT_ALIASES[cleaned] ?? null;
 }
+
+export function resolveCanonicalUnit(
+  requestedUnit: unknown,
+  canonicalUnit: string,
+  entityLabel = 'item'
+): { ok: true; unit: string } | { ok: false; error: string } {
+  if (
+    requestedUnit === undefined ||
+    requestedUnit === null ||
+    String(requestedUnit).trim() === ''
+  ) {
+    return { ok: true, unit: canonicalUnit };
+  }
+
+  const rawText = String(requestedUnit).trim();
+  const normalizedReq = normalizeMaterialUnit(rawText);
+  const normalizedCanonical =
+    normalizeMaterialUnit(canonicalUnit) ?? canonicalUnit.trim().toLowerCase();
+
+  if (!normalizedReq || normalizedReq !== normalizedCanonical) {
+    return {
+      ok: false,
+      error: `Unit mismatch for ${entityLabel}: configured unit is "${canonicalUnit}", not "${rawText}".`,
+    };
+  }
+
+  return { ok: true, unit: canonicalUnit };
+}
+

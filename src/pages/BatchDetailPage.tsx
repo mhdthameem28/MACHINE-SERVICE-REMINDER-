@@ -391,6 +391,8 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
         batchNumber: string;
         goodQuantity: number;
         quantityRejected: number;
+        remainingPieces?: number;
+        remainingBatch?: { id: string; quantity: number; piecesQuantity?: number | null } | null;
         reorderAlertTriggered: boolean;
       }>(`/api/batches/${encodeURIComponent(batchId)}/advance`, {
         method: 'POST',
@@ -425,13 +427,24 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
       setRejectionReasonInput('');
       setNote('');
 
+      if (res.remainingBatch) {
+        setRemainingBatchLink({
+          id: res.remainingBatch.id,
+          quantity: res.remainingBatch.quantity,
+        });
+      }
+
       const rejectNote =
         res.quantityRejected > 0
           ? ` (${res.goodQuantity} good pcs moved forward, ${res.quantityRejected} rejected logged to scrap)`
           : ` (${res.goodQuantity} good pcs moved forward)`;
+      const partialSplitNote =
+        res.remainingBatch && res.remainingPieces
+          ? ` Remaining ${res.remainingPieces} unprocessed pcs kept in ${res.fromStage.name} as ${res.remainingBatch.id}.`
+          : '';
 
       setFeedback(
-        `Batch advanced from ${res.fromStage.name} to ${res.toStage.name}${rejectNote}.${
+        `Batch advanced from ${res.fromStage.name} to ${res.toStage.name}${rejectNote}.${partialSplitNote}${
           res.reorderAlertTriggered ? ' Reorder alert triggered.' : ''
         }`
       );
@@ -510,6 +523,10 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
     parsedRejected >= 0 &&
     !exceedsAvailablePieces;
   const computedGoodQty = validMath ? parsedProcessed - parsedRejected : null;
+  const computedRemainingPieces =
+    validMath && batch.piecesQuantity !== null
+      ? Math.max(0, batch.piecesQuantity - parsedProcessed)
+      : null;
 
   const formatHistoryQtyIn = (h: BatchDetailData['history'][number]) => {
     if (h.qtyIn === null) return '—';
@@ -1268,6 +1285,22 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
                       {computedGoodQty !== null ? `${formatNumber(computedGoodQty)} pcs` : '—'}
                     </div>
                   </div>
+
+                  {computedRemainingPieces !== null && computedRemainingPieces > 0 && (
+                    <div className="p-3 rounded-xl border bg-amber-50/70 border-amber-200 text-amber-900 flex items-center justify-between gap-3 text-xs">
+                      <div>
+                        <div className="font-semibold">
+                          Remaining Unprocessed Kept in {batch.stageName}
+                        </div>
+                        <div className="text-[11px] opacity-85 mt-0.5">
+                          A separate batch will stay in {batch.stageName} for the remaining unprocessed pieces.
+                        </div>
+                      </div>
+                      <div className="text-base font-bold font-mono tabular-nums shrink-0">
+                        {formatNumber(computedRemainingPieces)} pcs
+                      </div>
+                    </div>
+                  )}
 
                   <div>
                     <label className="block text-xs font-medium text-slate-600 mb-1.5">

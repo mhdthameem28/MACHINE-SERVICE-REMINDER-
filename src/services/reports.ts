@@ -706,6 +706,7 @@ export async function runReport(
           .select({
             historyId: batchStageHistory.id,
             batchId: batches.id,
+            batchNote: batches.note,
             materialId: batches.materialId,
             partName: batches.partName,
             piecesQuantity: batches.piecesQuantity,
@@ -810,8 +811,10 @@ export async function runReport(
       }
 
       // 2. First Produced cut-piece entry per production batch (Stage 03+ output from Laser Cutting, or immediate dispatch with qtyOut > 0)
+      // Skip child batches created by partial Stage 02+ piece splits so initial cut pieces are not double-counted.
       const seenBatchProduction = new Set<string>();
       for (const h of batchHistoryRows) {
+        if (h.batchNote?.startsWith('Remaining piece balance split from ')) continue;
         if (seenBatchProduction.has(h.batchId)) continue;
         const isCutPieceStageRow =
           h.stageSequence >= 3 ||

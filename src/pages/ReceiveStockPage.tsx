@@ -110,6 +110,12 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
     }
   }, [selectedMaterial?.id]);
 
+  const allowedUnitsForMaterial = selectedMaterial
+    ? selectedMaterial.unit === 'qty'
+      ? ['qty', 'pcs']
+      : [selectedMaterial.unit]
+    : [...RECEIVE_STOCK_UNITS];
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submittingRef.current) return;
@@ -331,7 +337,7 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
                 aria-label="Unit of measurement"
                 className="self-stretch px-3 py-2.5 text-sm font-normal text-slate-700 bg-transparent border-l border-slate-200 hover:bg-slate-50/70 focus:outline-none focus:ring-0 cursor-pointer shrink-0"
               >
-                {RECEIVE_STOCK_UNITS.map((u) => (
+                {allowedUnitsForMaterial.map((u) => (
                   <option key={u} value={u}>
                     {u}
                   </option>
