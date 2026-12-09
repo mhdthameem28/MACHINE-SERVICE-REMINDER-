@@ -1,7 +1,8 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react';
-import { AlertCircle, Factory, Image as ImageIcon, Lock, Mail, ShieldCheck, User } from 'lucide-react';
+import { AlertCircle, Image as ImageIcon, Lock, Mail, ShieldCheck, User } from 'lucide-react';
 import { useAuth, AppUser } from '../context/AuthContext';
 import { useWallpaper } from '../context/WallpaperContext';
+import { CompanyLogo } from './CompanyLogo';
 
 const WallpaperModal = lazy(() =>
   import('./WallpaperModal').then((m) => ({ default: m.WallpaperModal }))
@@ -137,8 +138,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSignedIn }) => {
 
       <div className="relative z-10 w-full max-w-md">
         <div className="mb-8 text-center">
-          <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-slate-900 text-white mb-4 shadow-md border border-white/10">
-            <Factory className="w-5 h-5 text-indigo-400" />
+          <div className="flex justify-center mb-4">
+            <CompanyLogo size="lg" className="shadow-md border-white/60" />
           </div>
           <h1
             className={`text-2xl font-bold tracking-tight ${

@@ -639,7 +639,7 @@ export const SettingsPage: React.FC = () => {
                 type={userRole === 'admin' ? 'email' : 'text'}
                 value={userEmail}
                 onChange={(e) => setUserEmail(e.target.value)}
-                placeholder={userRole === 'admin' ? 'admin@company.com' : 'e.g. op101 or rajesh'}
+                placeholder={userRole === 'admin' ? 'admin@company.com' : 'e.g. op101, 101, or rajesh'}
                 required
                 className="w-full px-3.5 py-2 text-xs font-normal bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
               />

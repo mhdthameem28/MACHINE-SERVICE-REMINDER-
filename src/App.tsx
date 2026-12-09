@@ -3,7 +3,6 @@ import {
   BarChart3,
   Bell,
   Calculator,
-  Factory,
   Image as ImageIcon,
   Layers,
   LayoutDashboard,
@@ -25,6 +24,7 @@ import {
   ROLE_LABELS,
 } from './lib/roles';
 import { LoginScreen } from './components/LoginScreen';
+import { CompanyLogo } from './components/CompanyLogo';
 import type { NotificationItem } from './pages/NotificationsPage';
 import { formatDateTime } from './lib/format';
 
@@ -258,9 +258,7 @@ const WorkspaceShell: React.FC = () => {
     <>
       <div className="h-16 px-4 border-b border-slate-800 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-sm">
-            <Factory className="w-4 h-4 text-white" />
-          </div>
+          <CompanyLogo size="sm" />
           <span className="text-white font-bold text-sm leading-tight tracking-tight">
             Abone Cut Pieces Tracking
           </span>

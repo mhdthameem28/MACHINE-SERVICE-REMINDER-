@@ -81,16 +81,15 @@ const BASE_CSP_DIRECTIVES = [
 const STRICT_CSP = [...BASE_CSP_DIRECTIVES, "frame-ancestors 'none'"].join('; ');
 const PREVIEW_CSP = [
   ...BASE_CSP_DIRECTIVES,
-  "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com https://*.usercontent.goog",
+  "frame-ancestors 'self' https://aistudio.google.com https://makersuite.google.com https://*.google.com https://*.googleusercontent.com https://*.usercontent.goog",
 ].join('; ');
 
 app.use((req: Request, res: Response, next: NextFunction) => {
-  const isProd = process.env.NODE_ENV === 'production';
   res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
 
-  if (isProd || req.path.startsWith('/api')) {
+  if (req.path.startsWith('/api')) {
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Content-Security-Policy', STRICT_CSP);
   } else {
@@ -229,7 +228,7 @@ app.post('/api/auth/setup-admin', async (req: Request, res: Response) => {
 });
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const USERNAME_REGEX = /^[a-z0-9._-]{2,64}$/;
+const USERNAME_REGEX = /^[a-z0-9._-]{1,64}$/;
 
 app.post('/api/auth/login', async (req: Request, res: Response) => {
   try {
@@ -258,7 +257,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       .where(sql`lower(${users.email}) = ${identifier}`)
       .limit(1);
 
-    // Allow non-admin staff to also log in using their assigned numeric User ID (e.g. 2 or #2)
+    // Allow non-admin staff to log in using their assigned numeric User ID (e.g. 2 or #2)
     if (rows.length === 0) {
       const numericMatch = identifier.match(/^#?(\d+)$/);
       if (numericMatch) {
@@ -270,6 +269,24 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
             .where(and(eq(users.id, numericId), ne(users.role, 'admin')))
             .limit(1);
         }
+      }
+    }
+
+    // Allow non-admin staff to log in using their exact Full Name if unambiguous
+    if (rows.length === 0 && !identifier.includes('@')) {
+      const nameRows = await db
+        .select()
+        .from(users)
+        .where(
+          and(
+            sql`lower(trim(${users.name})) = ${identifier}`,
+            ne(users.role, 'admin'),
+            eq(users.active, true)
+          )
+        )
+        .limit(2);
+      if (nameRows.length === 1) {
+        rows = nameRows;
       }
     }
 
@@ -2481,16 +2498,10 @@ app.post(
             return res.status(400).json({ error: 'Please enter a valid email address.' });
           }
         } else {
-          if (/^\d+$/.test(loginId)) {
-            return res.status(400).json({
-              error:
-                'User ID / Username cannot be only numbers (numeric IDs are assigned automatically). Use e.g. op101 or rajesh.',
-            });
-          }
           if (!USERNAME_REGEX.test(loginId)) {
             return res.status(400).json({
               error:
-                "User ID / Username must be 2–64 characters using letters, numbers, '.', '-', or '_' with no spaces.",
+                "User ID / Username must use letters, numbers, '.', '-', or '_' with no spaces (e.g. op101, 101, or rajesh).",
             });
           }
           if (!password) {
@@ -2615,15 +2626,10 @@ app.patch(
           return res.status(400).json({ error: 'Please enter a valid email address.' });
         }
       } else {
-        if (/^\d+$/.test(effectiveLoginId)) {
-          return res.status(400).json({
-            error: 'User ID / Username cannot be only numbers. Use e.g. op101 or rajesh.',
-          });
-        }
         if (!USERNAME_REGEX.test(effectiveLoginId)) {
           return res.status(400).json({
             error:
-              "User ID / Username must be 2–64 characters using letters, numbers, '.', '-', or '_' with no spaces.",
+              "User ID / Username must use letters, numbers, '.', '-', or '_' with no spaces (e.g. op101, 101, or rajesh).",
           });
         }
       }
@@ -2954,10 +2960,17 @@ async function startServer() {
     );
     app.use(
       express.static(distDir, {
+        index: false,
         maxAge: '1h',
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
       })
     );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
