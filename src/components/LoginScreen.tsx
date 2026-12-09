@@ -1,6 +1,11 @@
-import React, { useEffect, useState } from 'react';
-import { AlertCircle, Factory, Lock, Mail, ShieldCheck } from 'lucide-react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
+import { AlertCircle, Factory, Image as ImageIcon, Lock, Mail, ShieldCheck } from 'lucide-react';
 import { useAuth, AppUser } from '../context/AuthContext';
+import { useWallpaper } from '../context/WallpaperContext';
+
+const WallpaperModal = lazy(() =>
+  import('./WallpaperModal').then((m) => ({ default: m.WallpaperModal }))
+);
 
 interface LoginScreenProps {
   onSignedIn: (user: AppUser) => void;
@@ -9,6 +14,7 @@ interface LoginScreenProps {
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onSignedIn }) => {
   const { loginWithEmail, setupInitialAdmin, loginWithGoogle, authError, clearAuthError } =
     useAuth();
+  const { activeWallpaper, preferences } = useWallpaper();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -18,6 +24,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSignedIn }) => {
   const [defaultAdminEmail, setDefaultAdminEmail] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [wallpaperOpen, setWallpaperOpen] = useState(false);
 
   useEffect(() => {
     let mounted = true;
@@ -83,23 +90,69 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSignedIn }) => {
   };
 
   const displayError = error || authError;
+  const hasLoginWallpaper = Boolean(preferences.showOnLogin && activeWallpaper.imageUrl);
+  const isDarkWallpaper = hasLoginWallpaper && activeWallpaper.tone === 'dark';
+
+  const loginScrimClass = isDarkWallpaper
+    ? preferences.intensity === 'rich'
+      ? 'bg-slate-950/35'
+      : preferences.intensity === 'balanced'
+      ? 'bg-slate-950/50'
+      : 'bg-slate-950/65'
+    : preferences.intensity === 'rich'
+    ? 'bg-[#F8FAFC]/35'
+    : preferences.intensity === 'balanced'
+    ? 'bg-[#F8FAFC]/55'
+    : 'bg-[#F8FAFC]/75';
 
   return (
-    <div className="min-h-screen w-full font-sans bg-[#F8FAFC] flex flex-col justify-center items-center px-4 py-12">
-      <div className="w-full max-w-md">
+    <div className="relative min-h-screen w-full font-sans bg-[#F8FAFC] flex flex-col justify-center items-center px-4 py-12 overflow-hidden">
+      {hasLoginWallpaper && activeWallpaper.imageUrl && (
+        <div className="pointer-events-none absolute inset-0 z-0" aria-hidden="true">
+          <img
+            src={activeWallpaper.imageUrl}
+            alt=""
+            decoding="async"
+            referrerPolicy="no-referrer"
+            className="w-full h-full object-cover object-center select-none"
+          />
+          <div className={`absolute inset-0 transition-colors duration-200 ${loginScrimClass}`} />
+        </div>
+      )}
+
+      <div className="fixed top-4 right-4 z-20">
+        <button
+          type="button"
+          onClick={() => setWallpaperOpen(true)}
+          className="px-3 py-2 text-xs font-medium text-slate-700 bg-white/95 backdrop-blur-xs border border-slate-300 rounded-lg hover:bg-white shadow-sm inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+        >
+          <ImageIcon className="w-3.5 h-3.5 text-indigo-600" />
+          <span>Wallpaper</span>
+        </button>
+      </div>
+
+      <div className="relative z-10 w-full max-w-md">
         <div className="mb-8 text-center">
-          <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-slate-900 text-white mb-4 shadow-md">
+          <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-slate-900 text-white mb-4 shadow-md border border-white/10">
             <Factory className="w-5 h-5 text-indigo-400" />
           </div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+          <h1
+            className={`text-2xl font-bold tracking-tight ${
+              isDarkWallpaper ? 'text-white drop-shadow-xs' : 'text-slate-900'
+            }`}
+          >
             Abone Cut Pieces Tracking
           </h1>
-          <p className="text-sm text-slate-500 mt-1.5">
-            Raw material ledger, batch traceability, and stage control
+          <p
+            className={`text-sm mt-1.5 ${
+              isDarkWallpaper ? 'text-slate-200 drop-shadow-xs' : 'text-slate-600 font-medium'
+            }`}
+          >
+            Orthopedic implant plate inventory, batch traceability, and stage control
           </p>
         </div>
 
-        <div className="bg-white border border-slate-200 rounded-2xl shadow-md p-6 sm:p-8">
+        <div className="bg-white/95 backdrop-blur-sm border border-slate-200 rounded-2xl shadow-lg p-6 sm:p-8">
           <div className="mb-6">
             <h2 className="text-lg font-bold tracking-tight text-slate-900">
               {setupMode ? 'Set Initial Administrator Password' : 'Sign in to workspace'}
@@ -241,6 +294,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSignedIn }) => {
           )}
         </div>
       </div>
+
+      <Suspense fallback={null}>
+        {wallpaperOpen && (
+          <WallpaperModal
+            open={wallpaperOpen}
+            onClose={() => setWallpaperOpen(false)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 };

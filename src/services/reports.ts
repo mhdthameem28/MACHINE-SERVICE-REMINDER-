@@ -350,6 +350,7 @@ export async function runReport(
         .select({
           id: stockMovements.id,
           batchId: stockMovements.batchId,
+          batchNumber: batches.batchNumber,
           code: materials.code,
           materialName: materials.name,
           partName: batches.partName,
@@ -370,6 +371,7 @@ export async function runReport(
 
       const rows = data.map((r) => ({
         batchId: r.batchId ?? '-',
+        batchNumber: r.batchNumber || r.batchId || '-',
         code: r.code,
         material: r.materialName,
         partName: r.partName ?? '-',
@@ -389,6 +391,7 @@ export async function runReport(
         title: 'Total Sent to Cutting Report',
         columns: [
           { key: 'batchId', label: 'Batch ID' },
+          { key: 'batchNumber', label: 'Batch No.' },
           { key: 'code', label: 'Code' },
           { key: 'material', label: 'Raw Material' },
           { key: 'partName', label: 'Part Name' },
@@ -889,6 +892,7 @@ export async function runReport(
       .select({
         historyId: batchStageHistory.id,
         batchId: batches.id,
+        stageBatchNumber: sql<string>`COALESCE(${batchStageHistory.batchNumber}, ${batches.batchNumber}, ${batches.id})`,
         code: materials.code,
         materialName: materials.name,
         partName: batches.partName,
@@ -920,6 +924,7 @@ export async function runReport(
 
     const rows = data.map((r) => ({
       batchId: r.batchId,
+      batchNumber: r.stageBatchNumber,
       code: r.code,
       material: r.materialName,
       partName: r.partName ?? '-',
@@ -944,6 +949,7 @@ export async function runReport(
       title: 'Batch Movement History Report',
       columns: [
         { key: 'batchId', label: 'Batch ID' },
+        { key: 'batchNumber', label: 'Stage Batch No.' },
         { key: 'code', label: 'Code' },
         { key: 'material', label: 'Raw Material' },
         { key: 'partName', label: 'Part Name' },

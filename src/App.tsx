@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   Bell,
   Calculator,
   Factory,
+  Image as ImageIcon,
   Layers,
   LayoutDashboard,
   LogOut,
@@ -16,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { AuthProvider, AppUser, useAuth } from './context/AuthContext';
+import { WallpaperProvider, useWallpaper } from './context/WallpaperContext';
 import {
   canAccessReports,
   canManageSettings,
@@ -23,18 +25,47 @@ import {
   ROLE_LABELS,
 } from './lib/roles';
 import { LoginScreen } from './components/LoginScreen';
-import { DashboardPage } from './pages/DashboardPage';
-import { ReceiveStockPage } from './pages/ReceiveStockPage';
-import { StockAdjustmentPage } from './pages/StockAdjustmentPage';
-import { BulkStockUpdatePage } from './pages/BulkStockUpdatePage';
-import { BatchesPage } from './pages/BatchesPage';
-import { BatchDetailPage } from './pages/BatchDetailPage';
-import { ScrapLogPage } from './pages/ScrapLogPage';
-import { ReportsPage } from './pages/ReportsPage';
-import { NotificationItem, NotificationsPage } from './pages/NotificationsPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { SheetWeightCalculatorModal } from './components/SheetWeightCalculatorModal';
+import type { NotificationItem } from './pages/NotificationsPage';
 import { formatDateTime } from './lib/format';
+
+const DashboardPage = lazy(() =>
+  import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage }))
+);
+const ReceiveStockPage = lazy(() =>
+  import('./pages/ReceiveStockPage').then((m) => ({ default: m.ReceiveStockPage }))
+);
+const StockAdjustmentPage = lazy(() =>
+  import('./pages/StockAdjustmentPage').then((m) => ({ default: m.StockAdjustmentPage }))
+);
+const BulkStockUpdatePage = lazy(() =>
+  import('./pages/BulkStockUpdatePage').then((m) => ({ default: m.BulkStockUpdatePage }))
+);
+const BatchesPage = lazy(() =>
+  import('./pages/BatchesPage').then((m) => ({ default: m.BatchesPage }))
+);
+const BatchDetailPage = lazy(() =>
+  import('./pages/BatchDetailPage').then((m) => ({ default: m.BatchDetailPage }))
+);
+const ScrapLogPage = lazy(() =>
+  import('./pages/ScrapLogPage').then((m) => ({ default: m.ScrapLogPage }))
+);
+const ReportsPage = lazy(() =>
+  import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage }))
+);
+const NotificationsPage = lazy(() =>
+  import('./pages/NotificationsPage').then((m) => ({ default: m.NotificationsPage }))
+);
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+);
+const SheetWeightCalculatorModal = lazy(() =>
+  import('./components/SheetWeightCalculatorModal').then((m) => ({
+    default: m.SheetWeightCalculatorModal,
+  }))
+);
+const WallpaperModal = lazy(() =>
+  import('./components/WallpaperModal').then((m) => ({ default: m.WallpaperModal }))
+);
 
 type NavPage =
   | 'dashboard'
@@ -55,6 +86,7 @@ function getDefaultRouteForRole(user: AppUser): NavPage {
 
 const WorkspaceShell: React.FC = () => {
   const { user, loading, logout, apiFetch } = useAuth();
+  const { activeWallpaper, preferences } = useWallpaper();
   const [page, setPage] = useState<NavPage>('dashboard');
   const [selectedBatchId, setSelectedBatchId] = useState<string | null>(null);
   const [receiveMaterialId, setReceiveMaterialId] = useState<number | undefined>(undefined);
@@ -64,24 +96,39 @@ const WorkspaceShell: React.FC = () => {
   const [bellOpen, setBellOpen] = useState(false);
   const [recentNotifications, setRecentNotifications] = useState<NotificationItem[]>([]);
   const [calculatorOpen, setCalculatorOpen] = useState(false);
+  const [wallpaperOpen, setWallpaperOpen] = useState(false);
 
-  const refreshNotifications = useCallback(async () => {
-    if (!user) return;
-    try {
-      const res = await apiFetch<{ notifications: NotificationItem[]; unreadCount: number }>(
-        '/api/notifications'
-      );
-      setUnreadCount(res.unreadCount);
-      setRecentNotifications(res.notifications.slice(0, 6));
-    } catch {
-      // Non-fatal background refresh
-    }
-  }, [apiFetch, user]);
+  const lastNotificationsFetchRef = useRef<number>(0);
+
+  const refreshNotifications = useCallback(
+    async (force = false) => {
+      if (!user) return;
+      const now = Date.now();
+      if (!force && now - lastNotificationsFetchRef.current < 30_000) {
+        return;
+      }
+      lastNotificationsFetchRef.current = now;
+      try {
+        const res = await apiFetch<{ notifications: NotificationItem[]; unreadCount: number }>(
+          '/api/notifications'
+        );
+        setUnreadCount(res.unreadCount);
+        setRecentNotifications(res.notifications.slice(0, 6));
+      } catch {
+        // Non-fatal background refresh
+      }
+    },
+    [apiFetch, user]
+  );
 
   useEffect(() => {
     if (user) {
-      setPage(getDefaultRouteForRole(user));
-      refreshNotifications();
+      const initialRoute = getDefaultRouteForRole(user);
+      setPage(initialRoute);
+      // DashboardPage fetches unreadNotifications directly; only prefetch notifications if landing elsewhere
+      if (initialRoute !== 'dashboard') {
+        refreshNotifications(true);
+      }
     }
   }, [user?.id]);
 
@@ -97,7 +144,7 @@ const WorkspaceShell: React.FC = () => {
       setReceiveMaterialId(params?.materialId);
     }
     setPage(target as NavPage);
-    refreshNotifications();
+    refreshNotifications(false);
   };
 
   const handleMarkBellRead = async (id: number) => {
@@ -303,9 +350,33 @@ const WorkspaceShell: React.FC = () => {
       )}
 
       {/* MAIN CONTENT */}
-      <main className="flex-1 flex flex-col h-full overflow-hidden bg-[#F8FAFC]">
+      <main className="relative flex-1 flex flex-col h-full overflow-hidden bg-[#F8FAFC]">
+        {preferences.showInWorkspace && activeWallpaper.imageUrl && (
+          <div
+            className="pointer-events-none absolute inset-0 z-0 overflow-hidden"
+            aria-hidden="true"
+          >
+            <img
+              src={activeWallpaper.imageUrl}
+              alt=""
+              decoding="async"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover object-center select-none"
+            />
+            <div
+              className={`absolute inset-0 transition-colors duration-200 ${
+                preferences.intensity === 'rich'
+                  ? 'bg-[#F8FAFC]/68'
+                  : preferences.intensity === 'balanced'
+                  ? 'bg-[#F8FAFC]/78'
+                  : 'bg-[#F8FAFC]/88'
+              }`}
+            />
+          </div>
+        )}
+
         {/* Top Header */}
-        <header className="h-16 bg-white border-b border-slate-200 flex items-center justify-between gap-4 px-6 shrink-0 relative z-20">
+        <header className="h-16 bg-white/95 backdrop-blur-xs border-b border-slate-200 flex items-center justify-between gap-4 px-6 shrink-0 relative z-20">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -322,14 +393,26 @@ const WorkspaceShell: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 sm:gap-4 shrink-0">
+          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+            {/* Ortho Plate Wallpaper Selector Trigger */}
+            <button
+              type="button"
+              onClick={() => setWallpaperOpen(true)}
+              title={`Wallpaper: ${activeWallpaper.label}`}
+              aria-label="Choose Orthopedic Implant Wallpaper"
+              className="px-3 py-2 text-slate-600 hover:text-indigo-600 border border-slate-300 rounded-lg bg-white hover:bg-indigo-50/60 hover:border-indigo-300 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <ImageIcon className="w-4 h-4" />
+              <span className="hidden md:inline text-xs font-medium">Wallpaper</span>
+            </button>
+
             {/* Sheet Weight Calculator Trigger */}
             <button
               type="button"
               onClick={() => setCalculatorOpen(true)}
               title="Sheet Weight Calculator"
               aria-label="Open Sheet Weight Calculator"
-              className="px-3 py-2 text-slate-600 hover:text-indigo-600 border border-slate-300 rounded-lg bg-white hover:bg-indigo-50/60 hover:border-indigo-300 transition-colors inline-flex items-center gap-1.5"
+              className="px-3 py-2 text-slate-600 hover:text-indigo-600 border border-slate-300 rounded-lg bg-white hover:bg-indigo-50/60 hover:border-indigo-300 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Calculator className="w-4 h-4" />
               <span className="hidden md:inline text-xs font-medium">Weight Calc</span>
@@ -342,7 +425,7 @@ const WorkspaceShell: React.FC = () => {
                 onClick={() => {
                   const next = !bellOpen;
                   setBellOpen(next);
-                  if (next) refreshNotifications();
+                  if (next) refreshNotifications(true);
                 }}
                 aria-label="Notifications"
                 className="relative p-2 text-slate-600 hover:text-slate-900 border border-slate-300 rounded-lg bg-white hover:bg-slate-50 transition-colors inline-flex items-center gap-1.5"
@@ -432,63 +515,90 @@ const WorkspaceShell: React.FC = () => {
         </header>
 
         {/* Page Content */}
-        <div className="flex-1 overflow-auto p-6">
+        <div className="relative z-10 flex-1 overflow-auto p-6">
           <div className="max-w-7xl w-full mx-auto">
-            {page === 'dashboard' && <DashboardPage onNavigate={navigate} />}
-            {page === 'receive' && canReceiveOrAdjustStock(user.role) && (
-              <ReceiveStockPage
-                initialMaterialId={receiveMaterialId}
-                onOpenBatch={(batchId) => navigate('batch-detail', { batchId })}
-                onOpenCalculator={() => setCalculatorOpen(true)}
-              />
-            )}
-            {page === 'adjust' && canReceiveOrAdjustStock(user.role) && (
-              <StockAdjustmentPage />
-            )}
-            {page === 'bulk-update' && canReceiveOrAdjustStock(user.role) && (
-              <BulkStockUpdatePage />
-            )}
-            {page === 'batches' && (
-              <BatchesPage
-                onOpenBatch={(batchId) => navigate('batch-detail', { batchId })}
-              />
-            )}
-            {page === 'batch-detail' && selectedBatchId && (
-              <BatchDetailPage
-                batchId={selectedBatchId}
-                onBack={() => navigate('batches')}
-                onOpenBatch={(id) => navigate('batch-detail', { batchId: id })}
-              />
-            )}
-            {page === 'scrap' && (
-              <ScrapLogPage
-                onOpenBatch={(batchId) => navigate('batch-detail', { batchId })}
-              />
-            )}
-            {page === 'reports' && canAccessReports(user.role) && <ReportsPage />}
-            {page === 'notifications' && (
-              <NotificationsPage
-                onUnreadCountChange={setUnreadCount}
-                onOpenBatch={(batchId) => navigate('batch-detail', { batchId })}
-              />
-            )}
-            {page === 'settings' && canManageSettings(user.role) && <SettingsPage />}
+            <Suspense
+              fallback={
+                <div className="py-12 text-center text-xs font-medium text-slate-500">
+                  Loading view...
+                </div>
+              }
+            >
+              {page === 'dashboard' && <DashboardPage onNavigate={navigate} />}
+              {page === 'receive' && canReceiveOrAdjustStock(user.role) && (
+                <ReceiveStockPage
+                  initialMaterialId={receiveMaterialId}
+                  onOpenBatch={(batchId) => navigate('batch-detail', { batchId })}
+                  onOpenCalculator={() => setCalculatorOpen(true)}
+                />
+              )}
+              {page === 'adjust' && canReceiveOrAdjustStock(user.role) && (
+                <StockAdjustmentPage />
+              )}
+              {page === 'bulk-update' && canReceiveOrAdjustStock(user.role) && (
+                <BulkStockUpdatePage
+                  onOpenBatch={(batchId) => navigate('batch-detail', { batchId })}
+                  onNavigate={(target) => navigate(target)}
+                />
+              )}
+              {page === 'batches' && (
+                <BatchesPage
+                  onOpenBatch={(batchId) => navigate('batch-detail', { batchId })}
+                  onManageStages={
+                    canManageSettings(user.role) ? () => navigate('settings') : undefined
+                  }
+                />
+              )}
+              {page === 'batch-detail' && selectedBatchId && (
+                <BatchDetailPage
+                  batchId={selectedBatchId}
+                  onBack={() => navigate('batches')}
+                  onOpenBatch={(id) => navigate('batch-detail', { batchId: id })}
+                />
+              )}
+              {page === 'scrap' && (
+                <ScrapLogPage
+                  onOpenBatch={(batchId) => navigate('batch-detail', { batchId })}
+                />
+              )}
+              {page === 'reports' && canAccessReports(user.role) && <ReportsPage />}
+              {page === 'notifications' && (
+                <NotificationsPage
+                  onUnreadCountChange={setUnreadCount}
+                  onOpenBatch={(batchId) => navigate('batch-detail', { batchId })}
+                />
+              )}
+              {page === 'settings' && canManageSettings(user.role) && <SettingsPage />}
+            </Suspense>
           </div>
         </div>
       </main>
 
-      <SheetWeightCalculatorModal
-        open={calculatorOpen}
-        onClose={() => setCalculatorOpen(false)}
-      />
+      <Suspense fallback={null}>
+        {calculatorOpen && (
+          <SheetWeightCalculatorModal
+            open={calculatorOpen}
+            onClose={() => setCalculatorOpen(false)}
+          />
+        )}
+
+        {wallpaperOpen && (
+          <WallpaperModal
+            open={wallpaperOpen}
+            onClose={() => setWallpaperOpen(false)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 };
 
 export default function App() {
   return (
-    <AuthProvider>
-      <WorkspaceShell />
-    </AuthProvider>
+    <WallpaperProvider>
+      <AuthProvider>
+        <WorkspaceShell />
+      </AuthProvider>
+    </WallpaperProvider>
   );
 }

@@ -151,7 +151,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (active) {
         setLoading(false);
       }
-    }, 1800);
+    }, 1200);
 
     let unsubscribe: () => void = () => {};
     const isSessionAuth = () => authModeRef.current === 'session';

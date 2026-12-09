@@ -48,12 +48,14 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
   const [partName, setPartName] = useState('');
   const [piecesQuantity, setPiecesQuantity] = useState('');
   const [knownPartNames, setKnownPartNames] = useState<string[]>([]);
+  const [batchNumber, setBatchNumber] = useState('');
   const [note, setNote] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [receiptResult, setReceiptResult] = useState<{
     batchId: string;
+    batchNumber?: string | null;
     receivedQuantity: number;
     receivedUnit: string;
     isOpening: boolean;
@@ -136,7 +138,7 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
     setSubmitting(true);
     try {
       const res = await apiFetch<{
-        batch: { id: string; quantity: number };
+        batch: { id: string; batchNumber?: string | null; quantity: number };
         isOpening: boolean;
         currentStage: { name: string };
         currentStock: number;
@@ -150,6 +152,7 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
           quantity: qtyNum,
           unit,
           movementDate,
+          batchNumber: batchNumber.trim() || undefined,
           sendToLaserCutting,
           partName: sendToLaserCutting ? partName.trim() : undefined,
           piecesQuantity: sendToLaserCutting ? piecesNum : undefined,
@@ -159,6 +162,7 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
 
       setReceiptResult({
         batchId: res.batch.id,
+        batchNumber: res.batch.batchNumber,
         receivedQuantity: qtyNum,
         receivedUnit: res.unit ?? unit,
         isOpening: res.isOpening,
@@ -168,6 +172,7 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
         reorderAlertTriggered: res.reorderAlertTriggered,
       });
       setQuantity('');
+      setBatchNumber('');
       setNote('');
       setPartName('');
       setPiecesQuantity('');
@@ -225,8 +230,11 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
           </div>
           <div className="text-xs text-emerald-800 space-y-0.5 font-mono tabular-nums">
             <div>
-              Batch ID: {receiptResult.batchId} · Received:{' '}
-              {formatWithUnit(receiptResult.receivedQuantity, receiptResult.receivedUnit)} · Current Stage:{' '}
+              Batch No.: {receiptResult.batchNumber || receiptResult.batchId}
+              {receiptResult.batchNumber && receiptResult.batchNumber !== receiptResult.batchId
+                ? ` (${receiptResult.batchId})`
+                : ''}{' '}
+              · Received: {formatWithUnit(receiptResult.receivedQuantity, receiptResult.receivedUnit)} · Current Stage:{' '}
               {receiptResult.stageName}
               {receiptResult.isOpening ? ' · Flagged as Opening Stock' : ''}
             </div>
@@ -335,17 +343,33 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
           </div>
         </div>
 
-        <div>
-          <label className="block text-xs font-medium text-slate-600 mb-1.5">
-            Reference Note (optional)
-          </label>
-          <input
-            type="text"
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            placeholder="Supplier invoice, heat number, or delivery challan"
-            className="w-full px-3.5 py-2.5 text-sm font-normal bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
-          />
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1.5">
+              Batch Number (optional)
+            </label>
+            <input
+              type="text"
+              value={batchNumber}
+              onChange={(e) => setBatchNumber(e.target.value)}
+              maxLength={100}
+              placeholder="Auto-generated if left blank"
+              className="w-full px-3.5 py-2.5 text-sm font-mono font-normal bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1.5">
+              Reference Note (optional)
+            </label>
+            <input
+              type="text"
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="Supplier invoice, heat number, or delivery challan"
+              className="w-full px-3.5 py-2.5 text-sm font-normal bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
+            />
+          </div>
         </div>
 
         {stage2 && (

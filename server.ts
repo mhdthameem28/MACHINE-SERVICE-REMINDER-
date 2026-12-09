@@ -37,6 +37,7 @@ import {
 import {
   adjustStock,
   advanceBatch,
+  bulkCreateProductsFromUpload,
   bulkImportMaterialsWithOpeningStock,
   bulkImportPartsWithOpeningStock,
   bulkUpdateStockFromUpload,
@@ -46,6 +47,7 @@ import {
   getAllPartsWithStock,
   getKnownPartNames,
   receiveStock,
+  updateStageBatchNumber,
 } from './src/services/production.ts';
 import { sendAlertEmail } from './src/services/mailer.ts';
 import {
@@ -124,22 +126,19 @@ function handleRouteError(res: Response, err: unknown, fallbackMessage: string) 
 
 app.get('/api/auth/setup-status', async (_req: Request, res: Response) => {
   try {
-    const adminsWithPassword = await db
-      .select({ id: users.id })
-      .from(users)
-      .where(and(eq(users.role, 'admin'), eq(users.active, true), sql`${users.passwordHash} IS NOT NULL`))
-      .limit(1);
-
-    const existingAdmins = await db
-      .select({ email: users.email, name: users.name })
+    const activeAdmins = await db
+      .select({
+        email: users.email,
+        hasPassword: sql<boolean>`${users.passwordHash} IS NOT NULL`,
+      })
       .from(users)
       .where(and(eq(users.role, 'admin'), eq(users.active, true)))
-      .orderBy(asc(users.id))
-      .limit(1);
+      .orderBy(asc(users.id));
 
+    const needsInitialPassword = !activeAdmins.some((a) => a.hasPassword);
     res.json({
-      needsInitialPassword: adminsWithPassword.length === 0,
-      defaultAdminEmail: existingAdmins[0]?.email ?? null,
+      needsInitialPassword,
+      defaultAdminEmail: activeAdmins[0]?.email ?? null,
     });
   } catch (err) {
     handleRouteError(res, err, 'Failed to check setup status');
@@ -298,7 +297,25 @@ app.get('/api/auth/me', requireAuth, (req: AuthRequest, res: Response) => {
 
 app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const [materialList, partList, activeStages] = await Promise.all([
+    const today = new Date();
+    const startWindow = new Date(
+      Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - 29)
+    );
+
+    const [
+      materialList,
+      partList,
+      activeStages,
+      recentBatches,
+      stageDistribution,
+      stageUnitRows,
+      batchAggregateRows,
+      scrapTotalRows,
+      rejectionsByStageRows,
+      topCutPartsRows,
+      dailyProdRows,
+      unreadRows,
+    ] = await Promise.all([
       getAllMaterialsWithStock(false),
       getAllPartsWithStock(false),
       db
@@ -306,53 +323,112 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) =
         .from(stages)
         .where(eq(stages.active, true))
         .orderBy(asc(stages.sequence), asc(stages.id)),
+      db
+        .select({
+          id: batches.id,
+          batchNumber: batches.batchNumber,
+          quantity: batches.quantity,
+          partName: batches.partName,
+          piecesQuantity: batches.piecesQuantity,
+          createdAt: batches.createdAt,
+          materialCode: materials.code,
+          materialName: materials.name,
+          materialUnit: sql<string>`COALESCE(${batches.unit}, ${materials.unit})`,
+          stageName: stages.name,
+          stageSequence: stages.sequence,
+          createdByName: users.name,
+        })
+        .from(batches)
+        .innerJoin(materials, eq(batches.materialId, materials.id))
+        .innerJoin(stages, eq(batches.currentStageId, stages.id))
+        .innerJoin(users, eq(batches.createdBy, users.id))
+        .orderBy(desc(batches.createdAt))
+        .limit(10),
+      db
+        .select({
+          stageId: stages.id,
+          stageName: stages.name,
+          sequence: stages.sequence,
+          batchCount: sql<number>`COUNT(${batches.id})::int`,
+          totalPieces: sql<number>`COALESCE(SUM(${batches.piecesQuantity}), 0)::int`,
+          totalRawQuantity: sql<number>`COALESCE(SUM(${batches.quantity}), 0)::double precision`,
+        })
+        .from(stages)
+        .leftJoin(batches, eq(batches.currentStageId, stages.id))
+        .where(eq(stages.active, true))
+        .groupBy(stages.id, stages.name, stages.sequence)
+        .orderBy(asc(stages.sequence)),
+      db
+        .select({
+          stageId: batches.currentStageId,
+          unit: sql<string>`COALESCE(${batches.unit}, ${materials.unit})`,
+          total: sql<number>`COALESCE(SUM(${batches.quantity}), 0)::double precision`,
+        })
+        .from(batches)
+        .innerJoin(materials, eq(batches.materialId, materials.id))
+        .groupBy(batches.currentStageId, sql`COALESCE(${batches.unit}, ${materials.unit})`),
+      db
+        .select({
+          sequence: stages.sequence,
+          count: sql<number>`COUNT(${batches.id})::int`,
+        })
+        .from(batches)
+        .innerJoin(stages, eq(batches.currentStageId, stages.id))
+        .groupBy(stages.sequence),
+      db
+        .select({
+          totalRejectedPieces: sql<number>`COALESCE(SUM(${scrapLogs.quantityRejected}), 0)::int`,
+        })
+        .from(scrapLogs),
+      db
+        .select({
+          stageId: stages.id,
+          stageName: stages.name,
+          sequence: stages.sequence,
+          rejectedPieces: sql<number>`COALESCE(SUM(${scrapLogs.quantityRejected}), 0)::int`,
+          incidentCount: sql<number>`COUNT(${scrapLogs.id})::int`,
+        })
+        .from(scrapLogs)
+        .innerJoin(stages, eq(scrapLogs.stageId, stages.id))
+        .groupBy(stages.id, stages.name, stages.sequence)
+        .orderBy(asc(stages.sequence)),
+      db
+        .select({
+          partName: sql<string>`trim(${batches.partName})`,
+          totalPieces: sql<number>`COALESCE(SUM(${batches.piecesQuantity}), 0)::int`,
+          batchCount: sql<number>`COUNT(${batches.id})::int`,
+          rawQuantity: sql<number>`COALESCE(SUM(${batches.quantity}), 0)::double precision`,
+        })
+        .from(batches)
+        .where(sql`${batches.partName} IS NOT NULL AND trim(${batches.partName}) <> ''`)
+        .groupBy(sql`trim(${batches.partName})`)
+        .orderBy(
+          desc(sql`COALESCE(SUM(${batches.piecesQuantity}), 0)`),
+          desc(sql`COUNT(${batches.id})`)
+        )
+        .limit(5),
+      db
+        .select({
+          dayKey: sql<string>`to_char(${batchStageHistory.movedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
+          goodPieces: sql<number>`COALESCE(SUM(${batchStageHistory.qtyOut}), 0)::int`,
+          rejectedPieces: sql<number>`COALESCE(SUM(${batchStageHistory.qtyRejected}), 0)::int`,
+          transitions: sql<number>`COUNT(${batchStageHistory.id})::int`,
+        })
+        .from(batchStageHistory)
+        .innerJoin(stages, eq(batchStageHistory.stageId, stages.id))
+        .where(
+          and(
+            sql`${batchStageHistory.movedAt} >= ${startWindow}`,
+            sql`${stages.sequence} >= 2`,
+            sql`${batchStageHistory.qtyOut} IS NOT NULL AND ${batchStageHistory.qtyOut} > 0`
+          )
+        )
+        .groupBy(sql`to_char(${batchStageHistory.movedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD')`),
+      db
+        .select({ count: sql<number>`COUNT(*)::int` })
+        .from(notifications)
+        .where(and(eq(notifications.userId, req.authUser!.id), eq(notifications.isRead, false))),
     ]);
-
-    const recentBatches = await db
-      .select({
-        id: batches.id,
-        quantity: batches.quantity,
-        partName: batches.partName,
-        piecesQuantity: batches.piecesQuantity,
-        createdAt: batches.createdAt,
-        materialCode: materials.code,
-        materialName: materials.name,
-        materialUnit: sql<string>`COALESCE(${batches.unit}, ${materials.unit})`,
-        stageName: stages.name,
-        stageSequence: stages.sequence,
-        createdByName: users.name,
-      })
-      .from(batches)
-      .innerJoin(materials, eq(batches.materialId, materials.id))
-      .innerJoin(stages, eq(batches.currentStageId, stages.id))
-      .innerJoin(users, eq(batches.createdBy, users.id))
-      .orderBy(desc(batches.createdAt))
-      .limit(10);
-
-    const stageDistribution = await db
-      .select({
-        stageId: stages.id,
-        stageName: stages.name,
-        sequence: stages.sequence,
-        batchCount: sql<number>`COUNT(${batches.id})::int`,
-        totalPieces: sql<number>`COALESCE(SUM(${batches.piecesQuantity}), 0)::int`,
-        totalRawQuantity: sql<number>`COALESCE(SUM(${batches.quantity}), 0)::double precision`,
-      })
-      .from(stages)
-      .leftJoin(batches, eq(batches.currentStageId, stages.id))
-      .where(eq(stages.active, true))
-      .groupBy(stages.id, stages.name, stages.sequence)
-      .orderBy(asc(stages.sequence));
-
-    const stageUnitRows = await db
-      .select({
-        stageId: batches.currentStageId,
-        unit: sql<string>`COALESCE(${batches.unit}, ${materials.unit})`,
-        total: sql<number>`COALESCE(SUM(${batches.quantity}), 0)::double precision`,
-      })
-      .from(batches)
-      .innerJoin(materials, eq(batches.materialId, materials.id))
-      .groupBy(batches.currentStageId, sql`COALESCE(${batches.unit}, ${materials.unit})`);
 
     const stageUnitsMap = new Map<number, { unit: string; total: number }[]>();
     for (const row of stageUnitRows) {
@@ -366,75 +442,6 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) =
       totalRawQuantity: Number((st.totalRawQuantity ?? 0).toFixed(4)),
       unitTotals: stageUnitsMap.get(st.stageId) ?? [],
     }));
-
-    // Executive KPI aggregates
-    const [batchAggregateRows, scrapTotalRows, rejectionsByStageRows, topCutPartsRows] =
-      await Promise.all([
-        db
-          .select({
-            batchesCreated: sql<number>`COUNT(${batches.id})::int`,
-            completedBatches: sql<number>`COALESCE(SUM(CASE WHEN ${stages.sequence} >= 4 THEN 1 ELSE 0 END), 0)::int`,
-            inProcessBatches: sql<number>`COALESCE(SUM(CASE WHEN ${stages.sequence} < 4 THEN 1 ELSE 0 END), 0)::int`,
-          })
-          .from(batches)
-          .innerJoin(stages, eq(batches.currentStageId, stages.id)),
-        db
-          .select({
-            totalRejectedPieces: sql<number>`COALESCE(SUM(${scrapLogs.quantityRejected}), 0)::int`,
-          })
-          .from(scrapLogs),
-        db
-          .select({
-            stageId: stages.id,
-            stageName: stages.name,
-            sequence: stages.sequence,
-            rejectedPieces: sql<number>`COALESCE(SUM(${scrapLogs.quantityRejected}), 0)::int`,
-            incidentCount: sql<number>`COUNT(${scrapLogs.id})::int`,
-          })
-          .from(scrapLogs)
-          .innerJoin(stages, eq(scrapLogs.stageId, stages.id))
-          .groupBy(stages.id, stages.name, stages.sequence)
-          .orderBy(asc(stages.sequence)),
-        db
-          .select({
-            partName: sql<string>`trim(${batches.partName})`,
-            totalPieces: sql<number>`COALESCE(SUM(${batches.piecesQuantity}), 0)::int`,
-            batchCount: sql<number>`COUNT(${batches.id})::int`,
-            rawQuantity: sql<number>`COALESCE(SUM(${batches.quantity}), 0)::double precision`,
-          })
-          .from(batches)
-          .where(sql`${batches.partName} IS NOT NULL AND trim(${batches.partName}) <> ''`)
-          .groupBy(sql`trim(${batches.partName})`)
-          .orderBy(
-            desc(sql`COALESCE(SUM(${batches.piecesQuantity}), 0)`),
-            desc(sql`COUNT(${batches.id})`)
-          )
-          .limit(5),
-      ]);
-
-    // Last 30 days daily good pieces produced (from stage transitions beyond Raw Material)
-    const today = new Date();
-    const startWindow = new Date(
-      Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - 29)
-    );
-
-    const dailyProdRows = await db
-      .select({
-        dayKey: sql<string>`to_char(${batchStageHistory.movedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD')`,
-        goodPieces: sql<number>`COALESCE(SUM(${batchStageHistory.qtyOut}), 0)::int`,
-        rejectedPieces: sql<number>`COALESCE(SUM(${batchStageHistory.qtyRejected}), 0)::int`,
-        transitions: sql<number>`COUNT(${batchStageHistory.id})::int`,
-      })
-      .from(batchStageHistory)
-      .innerJoin(stages, eq(batchStageHistory.stageId, stages.id))
-      .where(
-        and(
-          sql`${batchStageHistory.movedAt} >= ${startWindow}`,
-          sql`${stages.sequence} >= 2`,
-          sql`${batchStageHistory.qtyOut} IS NOT NULL AND ${batchStageHistory.qtyOut} > 0`
-        )
-      )
-      .groupBy(sql`to_char(${batchStageHistory.movedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD')`);
 
     const dailyProdMap = new Map(dailyProdRows.map((r) => [r.dayKey, r]));
     const monthNames = [
@@ -476,10 +483,21 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) =
       });
     }
 
-    const unreadRows = await db
-      .select({ count: sql<number>`COUNT(*)::int` })
-      .from(notifications)
-      .where(and(eq(notifications.userId, req.authUser!.id), eq(notifications.isRead, false)));
+    const finalStageSequence =
+      activeStages.length > 0
+        ? Math.max(...activeStages.map((s) => s.sequence))
+        : 4;
+    let totalBatchesCreated = 0;
+    let totalCompletedBatches = 0;
+    let totalInProcessBatches = 0;
+    for (const row of batchAggregateRows) {
+      totalBatchesCreated += row.count;
+      if (row.sequence >= finalStageSequence) {
+        totalCompletedBatches += row.count;
+      } else {
+        totalInProcessBatches += row.count;
+      }
+    }
 
     res.json({
       materials: materialList,
@@ -491,9 +509,9 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) =
       recentBatches,
       unreadNotifications: unreadRows[0]?.count ?? 0,
       executiveSummary: {
-        batchesCreated: batchAggregateRows[0]?.batchesCreated ?? 0,
-        completedBatches: batchAggregateRows[0]?.completedBatches ?? 0,
-        inProcessBatches: batchAggregateRows[0]?.inProcessBatches ?? 0,
+        batchesCreated: totalBatchesCreated,
+        completedBatches: totalCompletedBatches,
+        inProcessBatches: totalInProcessBatches,
         totalRejectedPieces: scrapTotalRows[0]?.totalRejectedPieces ?? 0,
         productionOverTime,
         rejectionsByStage: rejectionsByStageRows.filter((r) => r.rejectedPieces > 0),
@@ -512,15 +530,16 @@ app.get('/api/materials', requireAuth, async (req: AuthRequest, res: Response) =
   try {
     const includeInactive =
       req.query.includeInactive === 'true' && req.authUser?.role === 'admin';
-    const list = await getAllMaterialsWithStock(includeInactive);
-
-    const movementCounts = await db
-      .select({
-        materialId: stockMovements.materialId,
-        count: sql<number>`COUNT(*)::int`,
-      })
-      .from(stockMovements)
-      .groupBy(stockMovements.materialId);
+    const [list, movementCounts] = await Promise.all([
+      getAllMaterialsWithStock(includeInactive),
+      db
+        .select({
+          materialId: stockMovements.materialId,
+          count: sql<number>`COUNT(*)::int`,
+        })
+        .from(stockMovements)
+        .groupBy(stockMovements.materialId),
+    ]);
     const countMap = new Map(movementCounts.map((r) => [r.materialId, r.count]));
 
     res.json({
@@ -607,6 +626,7 @@ app.post(
           ? normalizeReceiveUnit(rawUnit)
           : undefined;
       const dateStr = String(req.body?.movementDate ?? '');
+      const batchNumber = req.body?.batchNumber ? String(req.body.batchNumber) : undefined;
       const sendToLaserCutting = Boolean(req.body?.sendToLaserCutting);
       const partName = req.body?.partName ? String(req.body.partName) : undefined;
       const piecesQuantity =
@@ -635,6 +655,7 @@ app.post(
         materialId,
         quantity,
         unit: unit ?? undefined,
+        batchNumber,
         movementDate,
         sendToLaserCutting,
         partName,
@@ -721,6 +742,12 @@ app.post(
         productName: r?.productName ? String(r.productName).trim() : undefined,
         quantity: Number(r?.quantity),
         unit: r?.unit ? String(r.unit).trim() : undefined,
+        batchNumber: r?.batchNumber ? String(r.batchNumber).trim() : undefined,
+        partName: r?.partName ? String(r.partName).trim() : undefined,
+        supplierName: r?.supplierName ? String(r.supplierName).trim() : undefined,
+        invoiceNumber: r?.invoiceNumber ? String(r.invoiceNumber).trim() : undefined,
+        invoiceDate: r?.invoiceDate ? String(r.invoiceDate).trim() : undefined,
+        note: r?.note ? String(r.note).trim() : undefined,
       }));
 
       const outcome = await bulkUpdateStockFromUpload({
@@ -737,12 +764,72 @@ app.post(
   }
 );
 
+app.post(
+  '/api/stock/bulk-new-products',
+  requireAuth,
+  requireRole(['admin']),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+      const dateStr = String(req.body?.movementDate ?? '');
+      const movementDate = dateStr ? new Date(dateStr) : new Date();
+
+      if (rows.length === 0) {
+        return res.status(400).json({ error: 'Please upload at least one product row.' });
+      }
+      if (rows.length > 1000) {
+        return res.status(400).json({ error: 'Maximum 1,000 rows per bulk new product upload.' });
+      }
+      if (Number.isNaN(movementDate.getTime())) {
+        return res.status(400).json({ error: 'Invalid opening stock date.' });
+      }
+
+      const normalizedRows = rows.map((r: Record<string, unknown>, idx: number) => {
+        const rawType = String(r?.productType ?? 'part').trim().toLowerCase();
+        const productType: 'material' | 'part' =
+          rawType === 'material' ? 'material' : 'part';
+        return {
+          rowNumber: Number(r?.rowNumber) || idx + 1,
+          itemCode: String(r?.itemCode ?? '').trim(),
+          productName: String(r?.productName ?? '').trim(),
+          productType,
+          unit: r?.unit ? String(r.unit).trim() : undefined,
+          reorderLevel:
+            r?.reorderLevel === undefined || r?.reorderLevel === null || r?.reorderLevel === ''
+              ? 0
+              : Number(r.reorderLevel),
+          openingQty:
+            r?.openingQty === undefined || r?.openingQty === null || r?.openingQty === ''
+              ? 0
+              : Number(r.openingQty),
+          batchNumber: r?.batchNumber ? String(r.batchNumber).trim() : undefined,
+          supplierName: r?.supplierName ? String(r.supplierName).trim() : undefined,
+          invoiceNumber: r?.invoiceNumber ? String(r.invoiceNumber).trim() : undefined,
+          invoiceDate: r?.invoiceDate ? String(r.invoiceDate).trim() : undefined,
+          note: r?.note ? String(r.note).trim() : undefined,
+        };
+      });
+
+      const outcome = await bulkCreateProductsFromUpload({
+        rows: normalizedRows,
+        movementDate,
+        userId: req.authUser!.id,
+      });
+
+      res.status(201).json(outcome);
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to bulk create new products');
+    }
+  }
+);
+
 app.get('/api/batches', requireAuth, async (_req: AuthRequest, res: Response) => {
   try {
     const [batchRows, activeStages, knownPartNames] = await Promise.all([
       db
         .select({
           id: batches.id,
+          batchNumber: batches.batchNumber,
           materialId: batches.materialId,
           materialCode: materials.code,
           materialName: materials.name,
@@ -789,6 +876,7 @@ app.get('/api/batches/:id', requireAuth, async (req: AuthRequest, res: Response)
     const batchRows = await db
       .select({
         id: batches.id,
+        batchNumber: batches.batchNumber,
         materialId: batches.materialId,
         materialCode: materials.code,
         materialName: materials.name,
@@ -827,6 +915,7 @@ app.get('/api/batches/:id', requireAuth, async (req: AuthRequest, res: Response)
         .select({
           id: batchStageHistory.id,
           batchId: batchStageHistory.batchId,
+          batchNumber: batchStageHistory.batchNumber,
           stageId: batchStageHistory.stageId,
           stageName: stages.name,
           stageSequence: stages.sequence,
@@ -904,6 +993,7 @@ app.post(
   async (req: AuthRequest, res: Response) => {
     try {
       const batchId = String(req.params.id);
+      const batchNumber = req.body?.batchNumber ? String(req.body.batchNumber) : undefined;
       const partName = req.body?.partName ? String(req.body.partName) : undefined;
       const quantityIssued =
         req.body?.quantityIssued !== undefined && req.body?.quantityIssued !== ''
@@ -942,6 +1032,7 @@ app.post(
       const note = req.body?.note ? String(req.body.note) : undefined;
       const outcome = await advanceBatch({
         batchId,
+        batchNumber,
         partName,
         quantityIssued,
         piecesQuantity,
@@ -959,6 +1050,38 @@ app.post(
       res.json(outcome);
     } catch (err) {
       handleRouteError(res, err, 'Failed to advance batch stage');
+    }
+  }
+);
+
+app.patch(
+  '/api/batches/:id/batch-number',
+  requireAuth,
+  requireRole(['admin', 'operator']),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const batchId = String(req.params.id);
+      const batchNumber = String(req.body?.batchNumber ?? '');
+      const stageId =
+        req.body?.stageId !== undefined && req.body?.stageId !== null && req.body?.stageId !== ''
+          ? Number(req.body.stageId)
+          : undefined;
+      const note = req.body?.note ? String(req.body.note) : undefined;
+
+      if (stageId !== undefined && (!Number.isInteger(stageId) || stageId <= 0)) {
+        return res.status(400).json({ error: 'Invalid stage ID.' });
+      }
+
+      const outcome = await updateStageBatchNumber({
+        batchId,
+        stageId,
+        batchNumber,
+        note,
+        userId: req.authUser!.id,
+      });
+      res.json(outcome);
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to update stage batch number');
     }
   }
 );
@@ -1368,6 +1491,14 @@ app.post(
     try {
       const inputRows = Array.isArray(req.body?.rows) ? req.body.rows : [];
       const skipExisting = req.body?.skipExisting !== false;
+      const existingAction: 'create_batches' | 'skip' =
+        req.body?.existingAction === 'create_batches'
+          ? 'create_batches'
+          : req.body?.existingAction === 'skip'
+          ? 'skip'
+          : skipExisting
+          ? 'skip'
+          : 'create_batches';
 
       if (inputRows.length === 0) {
         return res.status(400).json({ error: 'No material rows provided for import.' });
@@ -1446,38 +1577,65 @@ app.post(
         });
       }
 
-      const existingRows = await db.select({ code: materials.code }).from(materials);
-      const existingCodeSet = new Set(existingRows.map((r) => r.code.toUpperCase()));
+      const existingRows = await db
+        .select({
+          id: materials.id,
+          code: materials.code,
+          unit: materials.unit,
+          active: materials.active,
+        })
+        .from(materials);
+      const existingByCode = new Map(existingRows.map((r) => [r.code.toUpperCase(), r]));
 
-      const toInsert = prepared.filter((p) => !existingCodeSet.has(p.code));
-      const skippedCodes = prepared
-        .filter((p) => existingCodeSet.has(p.code))
-        .map((p) => p.code);
+      const toInsert = prepared.filter((p) => !existingByCode.has(p.code));
+      const matchedExisting = prepared.filter((p) => existingByCode.has(p.code));
 
-      if (!skipExisting && skippedCodes.length > 0) {
-        return res.status(409).json({
-          error: `Material code(s) already exist: ${skippedCodes.slice(0, 5).join(', ')}.`,
-        });
+      const existingForBatches: {
+        id: number;
+        code: string;
+        unit: string;
+        qty: number;
+      }[] = [];
+      const skippedCodes: string[] = [];
+
+      for (const item of matchedExisting) {
+        const existingMat = existingByCode.get(item.code)!;
+        if (existingAction === 'create_batches' && existingMat.active && item.qty > 0) {
+          existingForBatches.push({
+            id: existingMat.id,
+            code: existingMat.code,
+            unit: existingMat.unit,
+            qty: item.qty,
+          });
+        } else {
+          skippedCodes.push(item.code);
+        }
       }
 
-      if (toInsert.length === 0) {
+      if (toInsert.length === 0 && existingForBatches.length === 0) {
         return res.status(200).json({
           insertedCount: 0,
           openingStockCount: 0,
+          existingBatchCount: 0,
+          createdBatchIds: [],
           skippedCodes,
           materials: [],
         });
       }
 
-      const { inserted, openingCount } = await bulkImportMaterialsWithOpeningStock({
-        items: toInsert,
-        skippedCodes,
-        userId: req.authUser!.id,
-      });
+      const { inserted, openingCount, existingBatchCount, createdBatchIds } =
+        await bulkImportMaterialsWithOpeningStock({
+          items: toInsert,
+          existingItems: existingForBatches,
+          skippedCodes,
+          userId: req.authUser!.id,
+        });
 
       res.status(201).json({
         insertedCount: inserted.length,
         openingStockCount: openingCount,
+        existingBatchCount,
+        createdBatchIds,
         skippedCodes,
         materials: inserted,
       });
@@ -1615,6 +1773,14 @@ app.post(
     try {
       const inputRows = Array.isArray(req.body?.rows) ? req.body.rows : [];
       const skipExisting = req.body?.skipExisting !== false;
+      const existingAction: 'add_inventory' | 'skip' =
+        req.body?.existingAction === 'add_inventory'
+          ? 'add_inventory'
+          : req.body?.existingAction === 'skip'
+          ? 'skip'
+          : skipExisting
+          ? 'skip'
+          : 'add_inventory';
 
       if (inputRows.length === 0) {
         return res.status(400).json({ error: 'No part rows provided for import.' });
@@ -1698,33 +1864,56 @@ app.post(
         });
       }
 
-      const existingRows = await db.select({ code: parts.code }).from(parts);
-      const existingCodeSet = new Set(existingRows.map((r) => r.code.toUpperCase()));
+      const existingRows = await db
+        .select({
+          id: parts.id,
+          code: parts.code,
+          unit: parts.unit,
+          active: parts.active,
+        })
+        .from(parts);
+      const existingByCode = new Map(existingRows.map((r) => [r.code.toUpperCase(), r]));
 
-      const toInsert = prepared.filter((p) => !existingCodeSet.has(p.code));
-      const skippedCodes = prepared
-        .filter((p) => existingCodeSet.has(p.code))
-        .map((p) => p.code);
+      const toInsert = prepared.filter((p) => !existingByCode.has(p.code));
+      const matchedExisting = prepared.filter((p) => existingByCode.has(p.code));
 
-      if (!skipExisting && skippedCodes.length > 0) {
-        return res.status(409).json({
-          error: `Part code(s) already exist: ${skippedCodes.slice(0, 5).join(', ')}.`,
-        });
+      const existingForInventory: {
+        id: number;
+        code: string;
+        unit: string;
+        qty: number;
+      }[] = [];
+      const skippedCodes: string[] = [];
+
+      for (const item of matchedExisting) {
+        const existingPart = existingByCode.get(item.code)!;
+        if (existingAction === 'add_inventory' && existingPart.active && item.qty > 0) {
+          existingForInventory.push({
+            id: existingPart.id,
+            code: existingPart.code,
+            unit: existingPart.unit,
+            qty: item.qty,
+          });
+        } else {
+          skippedCodes.push(item.code);
+        }
       }
 
-      if (toInsert.length === 0) {
+      if (toInsert.length === 0 && existingForInventory.length === 0) {
         return res.status(200).json({
           insertedCount: 0,
           openingStockCount: 0,
+          existingStockCount: 0,
           reorderAlertCount: 0,
           skippedCodes,
           parts: [],
         });
       }
 
-      const { inserted, openingCount, reorderAlertCount } =
+      const { inserted, openingCount, existingStockCount, reorderAlertCount } =
         await bulkImportPartsWithOpeningStock({
           items: toInsert,
+          existingItems: existingForInventory,
           skippedCodes,
           userId: req.authUser!.id,
         });
@@ -1732,6 +1921,7 @@ app.post(
       res.status(201).json({
         insertedCount: inserted.length,
         openingStockCount: openingCount,
+        existingStockCount,
         reorderAlertCount,
         skippedCodes,
         parts: inserted,
@@ -2599,8 +2789,22 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ error: 'Internal server error' });
 });
 
+async function ensureAdditiveSchemaColumns() {
+  await db.execute(sql`ALTER TABLE "batches" ADD COLUMN IF NOT EXISTS "batch_number" text`);
+  await db.execute(
+    sql`ALTER TABLE "batch_stage_history" ADD COLUMN IF NOT EXISTS "batch_number" text`
+  );
+}
+
 async function startServer() {
   const port = Number(process.env.PORT || 3000);
+
+  // Ensure additive schema columns exist on live Neon database before serving requests
+  try {
+    await ensureAdditiveSchemaColumns();
+  } catch (err) {
+    console.warn('Initial additive schema check failed:', err);
+  }
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -2611,7 +2815,18 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+      })
+    );
+    app.use(
+      express.static(distDir, {
+        maxAge: '1h',
+      })
+    );
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });

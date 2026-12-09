@@ -523,11 +523,19 @@ export const PartsSettingsPanel: React.FC<PartsSettingsPanelProps> = ({
           onClose={() => setShowBulkModal(false)}
           onImported={async (summary) => {
             setShowBulkModal(false);
-            const openingNote =
-              summary.openingStockCount > 0
-                ? ` and recorded ${summary.openingStockCount} Opening Stock ledger entr${
-                    summary.openingStockCount === 1 ? 'y' : 'ies'
+            const totalInventorySaved =
+              summary.openingStockCount + summary.existingStockCount;
+            const partText =
+              summary.insertedCount > 0
+                ? `Imported ${summary.insertedCount} new cut part${
+                    summary.insertedCount === 1 ? '' : 's'
                   }`
+                : '';
+            const inventoryText =
+              totalInventorySaved > 0
+                ? `Saved ${totalInventorySaved} cut part receipt${
+                    totalInventorySaved === 1 ? '' : 's'
+                  } to Cut Parts Inventory`
                 : '';
             const alertNote =
               summary.reorderAlertCount > 0
@@ -537,13 +545,12 @@ export const PartsSettingsPanel: React.FC<PartsSettingsPanelProps> = ({
                 : '';
             const skippedNote =
               summary.skippedCodes.length > 0
-                ? ` (${summary.skippedCodes.length} duplicate code(s) skipped)`
+                ? ` (${summary.skippedCodes.length} skipped)`
                 : '';
-            onNotice(
-              `Imported ${summary.insertedCount} part${
-                summary.insertedCount === 1 ? '' : 's'
-              }${openingNote}${alertNote}${skippedNote}.`
-            );
+            const summaryText =
+              [partText, inventoryText].filter(Boolean).join(' and ') ||
+              'Bulk upload processed';
+            onNotice(`${summaryText}${alertNote}${skippedNote}.`);
             await onRefresh();
           }}
         />

@@ -17,6 +17,7 @@ interface BulkImportPartsModalProps {
   onImported: (summary: {
     insertedCount: number;
     openingStockCount: number;
+    existingStockCount: number;
     reorderAlertCount: number;
     skippedCodes: string[];
   }) => void;
@@ -55,7 +56,7 @@ export const BulkImportPartsModal: React.FC<BulkImportPartsModalProps> = ({
   const { apiFetch } = useAuth();
   const [fileName, setFileName] = useState<string | null>(null);
   const [parsedRows, setParsedRows] = useState<ParsedPartRow[]>([]);
-  const [skipExisting, setSkipExisting] = useState(true);
+  const [existingAction, setExistingAction] = useState<'add_inventory' | 'skip'>('add_inventory');
   const [parseError, setParseError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -109,6 +110,7 @@ export const BulkImportPartsModal: React.FC<BulkImportPartsModalProps> = ({
           'quantity',
           'stock',
           'qtyopeningstock',
+          'qtyopening',
         ]);
 
         const code = String(codeRaw ?? '').trim().toUpperCase();
@@ -266,15 +268,20 @@ export const BulkImportPartsModal: React.FC<BulkImportPartsModalProps> = ({
 
   const readyRows = parsedRows.filter((r) => r.status === 'ready');
   const existingRows = parsedRows.filter((r) => r.status === 'exists');
+  const existingStockRows = existingRows.filter((r) => r.qty > 0);
   const errorRows = parsedRows.filter(
     (r) => r.status === 'invalid' || r.status === 'duplicate'
   );
 
+  const inventoryAdditionsCount =
+    readyRows.filter((r) => r.qty > 0).length +
+    (existingAction === 'add_inventory' ? existingStockRows.length : 0);
+
   const canImport =
     parsedRows.length > 0 &&
     errorRows.length === 0 &&
-    readyRows.length > 0 &&
-    (skipExisting || existingRows.length === 0);
+    (readyRows.length > 0 ||
+      (existingAction === 'add_inventory' && existingStockRows.length > 0));
 
   const handleImport = async () => {
     if (!canImport) return;
@@ -282,7 +289,11 @@ export const BulkImportPartsModal: React.FC<BulkImportPartsModalProps> = ({
     setParseError(null);
     try {
       const payloadRows = parsedRows
-        .filter((r) => r.status === 'ready' || (!skipExisting && r.status === 'exists'))
+        .filter(
+          (r) =>
+            r.status === 'ready' ||
+            (existingAction === 'add_inventory' && r.status === 'exists' && r.qty > 0)
+        )
         .map((r) => ({
           code: r.code,
           name: r.name,
@@ -294,18 +305,20 @@ export const BulkImportPartsModal: React.FC<BulkImportPartsModalProps> = ({
       const res = await apiFetch<{
         insertedCount: number;
         openingStockCount: number;
+        existingStockCount?: number;
         reorderAlertCount?: number;
         skippedCodes: string[];
       }>('/api/settings/parts/bulk-import', {
         method: 'POST',
-        body: JSON.stringify({ rows: payloadRows, skipExisting }),
+        body: JSON.stringify({ rows: payloadRows, existingAction }),
       });
 
       onImported({
         insertedCount: res.insertedCount,
         openingStockCount: res.openingStockCount ?? 0,
+        existingStockCount: res.existingStockCount ?? 0,
         reorderAlertCount: res.reorderAlertCount ?? 0,
-        skippedCodes: res.skippedCodes,
+        skippedCodes: res.skippedCodes ?? [],
       });
     } catch (err) {
       setParseError(err instanceof Error ? err.message : 'Bulk import failed');
@@ -323,7 +336,7 @@ export const BulkImportPartsModal: React.FC<BulkImportPartsModalProps> = ({
               Bulk Import Parts Master (Cut Pieces)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Columns: Part Code, Part Name, Unit, Reorder Level, Qty (Opening Stock). Rows with Qty &gt; 0 automatically create Opening Stock ledger entries.
+              Columns: Part Code, Part Name, Unit, Reorder Level, Qty (Opening Stock). Cut pieces parts with Qty &gt; 0 save directly into Cut Parts Inventory (no production batch created).
             </p>
           </div>
           <button
@@ -393,13 +406,16 @@ export const BulkImportPartsModal: React.FC<BulkImportPartsModalProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
                 <div className="flex flex-wrap items-center gap-4 font-mono tabular-nums">
                   <span className="text-emerald-700 font-semibold">
-                    {readyRows.length} ready
+                    {readyRows.length} new
                   </span>
                   {existingRows.length > 0 && (
-                    <span className="text-amber-700 font-semibold">
-                      {existingRows.length} already exist
+                    <span className="text-indigo-700 font-semibold">
+                      {existingRows.length} existing ({existingStockRows.length} with Qty &gt; 0)
                     </span>
                   )}
+                  <span className="text-slate-700 font-semibold">
+                    {inventoryAdditionsCount} saved to Cut Parts Inventory
+                  </span>
                   {errorRows.length > 0 && (
                     <span className="text-red-700 font-semibold">
                       {errorRows.length} invalid
@@ -408,15 +424,29 @@ export const BulkImportPartsModal: React.FC<BulkImportPartsModalProps> = ({
                 </div>
 
                 {existingRows.length > 0 && (
-                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={skipExisting}
-                      onChange={(e) => setSkipExisting(e.target.checked)}
-                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-                    />
-                    <span>Skip existing part codes</span>
-                  </label>
+                  <div className="flex flex-wrap items-center gap-3 text-xs text-slate-700">
+                    <span className="font-medium text-slate-600">Existing codes:</span>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="partExistingAction"
+                        checked={existingAction === 'add_inventory'}
+                        onChange={() => setExistingAction('add_inventory')}
+                        className="text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span>Add to Cut Parts Inventory</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="partExistingAction"
+                        checked={existingAction === 'skip'}
+                        onChange={() => setExistingAction('skip')}
+                        className="text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span>Skip existing</span>
+                    </label>
+                  </div>
                 )}
               </div>
 
@@ -430,53 +460,72 @@ export const BulkImportPartsModal: React.FC<BulkImportPartsModalProps> = ({
                       <th className="px-3 py-2.5">Unit</th>
                       <th className="px-3 py-2.5 text-right">Reorder Level</th>
                       <th className="px-3 py-2.5 text-right">Qty (Opening)</th>
-                      <th className="px-3 py-2.5">Validation</th>
+                      <th className="px-3 py-2.5">Destination / Validation</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {parsedRows.map((row) => (
-                      <tr
-                        key={row.rowNumber}
-                        className={
-                          row.status === 'invalid' || row.status === 'duplicate'
-                            ? 'bg-red-50/60 hover:bg-red-50'
-                            : row.status === 'exists'
-                            ? 'bg-amber-50/40 hover:bg-amber-50/70'
-                            : 'hover:bg-slate-50'
-                        }
-                      >
-                        <td className="px-3 py-2 font-mono tabular-nums text-slate-500">
-                          {row.rowNumber}
-                        </td>
-                        <td className="px-3 py-2 font-mono font-semibold text-slate-900">
-                          {row.code || '—'}
-                        </td>
-                        <td className="px-3 py-2 text-slate-800">{row.name || '—'}</td>
-                        <td className="px-3 py-2 font-mono text-slate-700">
-                          {row.unit ?? row.rawUnit ?? '—'}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800">
-                          {row.reorderLevel}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-slate-900">
-                          {row.qty}
-                        </td>
-                        <td className="px-3 py-2">
-                          {row.status === 'ready' ? (
-                            <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>Ready</span>
-                            </span>
-                          ) : row.status === 'exists' ? (
-                            <span className="text-amber-700 font-medium">
-                              {skipExisting ? 'Will skip (exists)' : 'Conflict (exists)'}
-                            </span>
-                          ) : (
-                            <span className="text-red-700 font-medium">{row.reason}</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+                    {parsedRows.map((row) => {
+                      const addsToInventory =
+                        row.status === 'exists' &&
+                        existingAction === 'add_inventory' &&
+                        row.qty > 0;
+                      return (
+                        <tr
+                          key={row.rowNumber}
+                          className={
+                            row.status === 'invalid' || row.status === 'duplicate'
+                              ? 'bg-red-50/60 hover:bg-red-50'
+                              : addsToInventory
+                              ? 'bg-indigo-50/40 hover:bg-indigo-50/70'
+                              : row.status === 'exists'
+                              ? 'bg-amber-50/40 hover:bg-amber-50/70'
+                              : 'hover:bg-slate-50'
+                          }
+                        >
+                          <td className="px-3 py-2 font-mono tabular-nums text-slate-500">
+                            {row.rowNumber}
+                          </td>
+                          <td className="px-3 py-2 font-mono font-semibold text-slate-900">
+                            {row.code || '—'}
+                          </td>
+                          <td className="px-3 py-2 text-slate-800">{row.name || '—'}</td>
+                          <td className="px-3 py-2 font-mono text-slate-700">
+                            {row.unit ?? row.rawUnit ?? '—'}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800">
+                            {row.reorderLevel}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-slate-900">
+                            {row.qty}
+                          </td>
+                          <td className="px-3 py-2">
+                            {row.status === 'ready' ? (
+                              <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  {row.qty > 0
+                                    ? `New Part + Cut Parts Inventory (+${row.qty})`
+                                    : 'New Part (Qty 0)'}
+                                </span>
+                              </span>
+                            ) : addsToInventory ? (
+                              <span className="inline-flex items-center gap-1 text-indigo-700 font-medium">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>{`Existing → Add to Cut Parts Inventory (+${row.qty})`}</span>
+                              </span>
+                            ) : row.status === 'exists' ? (
+                              <span className="text-amber-700 font-medium">
+                                {existingAction === 'add_inventory'
+                                  ? 'Will skip (Qty = 0)'
+                                  : 'Will skip (exists)'}
+                              </span>
+                            ) : (
+                              <span className="text-red-700 font-medium">{row.reason}</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -499,8 +548,16 @@ export const BulkImportPartsModal: React.FC<BulkImportPartsModalProps> = ({
             className="px-4 py-2 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 shadow-sm disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap transition-colors"
           >
             {submitting
-              ? 'Importing...'
-              : `Import ${readyRows.length} Part${readyRows.length === 1 ? '' : 's'}`}
+              ? 'Saving...'
+              : readyRows.length > 0 && inventoryAdditionsCount > 0
+              ? `Import ${readyRows.length} Part${
+                  readyRows.length === 1 ? '' : 's'
+                } & Save ${inventoryAdditionsCount} to Inventory`
+              : readyRows.length > 0
+              ? `Import ${readyRows.length} Part${readyRows.length === 1 ? '' : 's'}`
+              : `Save ${inventoryAdditionsCount} Part${
+                  inventoryAdditionsCount === 1 ? '' : 's'
+                } to Inventory`}
           </button>
         </div>
       </div>

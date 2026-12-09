@@ -15,7 +15,11 @@ import {
   users,
 } from '../db/schema.ts';
 import { sendAlertEmail } from './mailer.ts';
-import { normalizeReceiveUnit } from '../lib/units.ts';
+import {
+  MATERIAL_UNITS,
+  normalizeMaterialUnit,
+  normalizeReceiveUnit,
+} from '../lib/units.ts';
 
 export class DomainError extends Error {
   status: number;
@@ -74,25 +78,26 @@ export async function getMaterialStockSummary(executor: DbExecutor, materialId: 
 
 export async function getAllMaterialsWithStock(includeInactive = false) {
   try {
-    const materialRows = includeInactive
-      ? await db.select().from(materials).orderBy(asc(materials.code))
-      : await db
-          .select()
-          .from(materials)
-          .where(eq(materials.active, true))
-          .orderBy(asc(materials.code));
-
-    const ledgerRows = await db
-      .select({
-        materialId: stockMovements.materialId,
-        receipts: sql<number>`COALESCE(SUM(CASE WHEN ${stockMovements.type} = 'receipt' THEN ${stockMovements.quantity} ELSE 0 END), 0)::double precision`,
-        issues: sql<number>`COALESCE(SUM(CASE WHEN ${stockMovements.type} = 'issue' THEN ${stockMovements.quantity} ELSE 0 END), 0)::double precision`,
-        adjustments: sql<number>`COALESCE(SUM(CASE WHEN ${stockMovements.type} = 'adjustment' THEN ${stockMovements.quantity} ELSE 0 END), 0)::double precision`,
-        currentStock: sql<number>`COALESCE(SUM(CASE WHEN ${stockMovements.type} = 'receipt' THEN ${stockMovements.quantity} WHEN ${stockMovements.type} = 'issue' THEN -${stockMovements.quantity} WHEN ${stockMovements.type} = 'adjustment' THEN ${stockMovements.quantity} ELSE 0 END), 0)::double precision`,
-        lastMovementDate: sql<string | null>`MAX(${stockMovements.movementDate})`,
-      })
-      .from(stockMovements)
-      .groupBy(stockMovements.materialId);
+    const [materialRows, ledgerRows] = await Promise.all([
+      includeInactive
+        ? db.select().from(materials).orderBy(asc(materials.code))
+        : db
+            .select()
+            .from(materials)
+            .where(eq(materials.active, true))
+            .orderBy(asc(materials.code)),
+      db
+        .select({
+          materialId: stockMovements.materialId,
+          receipts: sql<number>`COALESCE(SUM(CASE WHEN ${stockMovements.type} = 'receipt' THEN ${stockMovements.quantity} ELSE 0 END), 0)::double precision`,
+          issues: sql<number>`COALESCE(SUM(CASE WHEN ${stockMovements.type} = 'issue' THEN ${stockMovements.quantity} ELSE 0 END), 0)::double precision`,
+          adjustments: sql<number>`COALESCE(SUM(CASE WHEN ${stockMovements.type} = 'adjustment' THEN ${stockMovements.quantity} ELSE 0 END), 0)::double precision`,
+          currentStock: sql<number>`COALESCE(SUM(CASE WHEN ${stockMovements.type} = 'receipt' THEN ${stockMovements.quantity} WHEN ${stockMovements.type} = 'issue' THEN -${stockMovements.quantity} WHEN ${stockMovements.type} = 'adjustment' THEN ${stockMovements.quantity} ELSE 0 END), 0)::double precision`,
+          lastMovementDate: sql<string | null>`MAX(${stockMovements.movementDate})`,
+        })
+        .from(stockMovements)
+        .groupBy(stockMovements.materialId),
+    ]);
 
     const ledgerMap = new Map(ledgerRows.map((r) => [r.materialId, r]));
 
@@ -245,6 +250,7 @@ export async function receiveStock(params: {
   materialId: number;
   quantity: number;
   unit?: string;
+  batchNumber?: string;
   movementDate: Date;
   sendToLaserCutting: boolean;
   partName?: string;
@@ -323,6 +329,7 @@ export async function receiveStock(params: {
 
       const now = new Date();
       const batchId = await generateNextBatchId(tx, now);
+      const effectiveBatchNumber = params.batchNumber?.trim() || batchId;
       const targetStage = params.sendToLaserCutting ? stage2 : stage1;
       const effectiveUnit = requestedUnit ?? material.unit;
 
@@ -330,6 +337,7 @@ export async function receiveStock(params: {
         .insert(batches)
         .values({
           id: batchId,
+          batchNumber: effectiveBatchNumber,
           materialId: material.id,
           currentStageId: targetStage.id,
           quantity: params.quantity,
@@ -345,6 +353,7 @@ export async function receiveStock(params: {
       // Stage 01 history row
       await tx.insert(batchStageHistory).values({
         batchId,
+        batchNumber: effectiveBatchNumber,
         stageId: stage1.id,
         qtyIn: null,
         qtyRejected: 0,
@@ -359,6 +368,7 @@ export async function receiveStock(params: {
       if (params.sendToLaserCutting && stage2) {
         await tx.insert(batchStageHistory).values({
           batchId,
+          batchNumber: effectiveBatchNumber,
           stageId: stage2.id,
           qtyIn: piecesQty,
           qtyRejected: 0,
@@ -601,6 +611,7 @@ export async function adjustStock(params: {
 
 export async function advanceBatch(params: {
   batchId: string;
+  batchNumber?: string;
   partName?: string;
   quantityIssued?: number;
   piecesQuantity?: number;
@@ -671,6 +682,12 @@ export async function advanceBatch(params: {
       const now = new Date();
       const customNote = params.note?.trim();
       const batchUnit = batch.unit || material?.unit || '';
+      const previousBatchNumber = batch.batchNumber?.trim() || batch.id;
+      const requestedBatchNumber = params.batchNumber?.trim();
+      if (requestedBatchNumber && requestedBatchNumber.length > 100) {
+        throw new DomainError('Batch number must be 100 characters or fewer.');
+      }
+      const nextBatchNumber = requestedBatchNumber || previousBatchNumber;
 
       if (isTransitionFromRawToCutting) {
         const trimmedPartName = params.partName?.trim() || '';
@@ -707,6 +724,7 @@ export async function advanceBatch(params: {
           .update(batches)
           .set({
             currentStageId: nextStage.id,
+            batchNumber: nextBatchNumber,
             quantity: issuedQty,
             partName: trimmedPartName,
             piecesQuantity: null,
@@ -720,6 +738,7 @@ export async function advanceBatch(params: {
         let remainingBatch: typeof updatedBatch | null = null;
         if (remainingQty > 0) {
           const splitBatchId = await generateNextBatchId(tx, now);
+          const splitBatchNumber = batch.batchNumber?.trim() || splitBatchId;
           const splitNote = `Remaining balance split from ${batch.id}${
             batch.note ? ` (${batch.note})` : ''
           }`;
@@ -728,6 +747,7 @@ export async function advanceBatch(params: {
             .insert(batches)
             .values({
               id: splitBatchId,
+              batchNumber: splitBatchNumber,
               materialId: batch.materialId,
               currentStageId: currentStage.id,
               quantity: remainingQty,
@@ -743,6 +763,7 @@ export async function advanceBatch(params: {
 
           await tx.insert(batchStageHistory).values({
             batchId: splitBatchId,
+            batchNumber: splitBatchNumber,
             stageId: currentStage.id,
             qtyIn: null,
             qtyRejected: 0,
@@ -768,6 +789,7 @@ export async function advanceBatch(params: {
 
         await tx.insert(batchStageHistory).values({
           batchId: batch.id,
+          batchNumber: nextBatchNumber,
           stageId: nextStage.id,
           qtyIn: issuedQty,
           qtyRejected: 0,
@@ -824,6 +846,8 @@ export async function advanceBatch(params: {
           details: JSON.stringify({
             fromStage: currentStage.name,
             toStage: nextStage.name,
+            previousBatchNumber,
+            batchNumber: nextBatchNumber,
             materialCode: material?.code,
             availableQuantity: batch.quantity,
             quantityIssued: issuedQty,
@@ -935,6 +959,7 @@ export async function advanceBatch(params: {
         .update(batches)
         .set({
           currentStageId: nextStage.id,
+          batchNumber: nextBatchNumber,
           piecesQuantity: goodQty,
           ...(isBendingTransition
             ? { bendingInchargeName: trimmedBendingIncharge }
@@ -959,6 +984,7 @@ export async function advanceBatch(params: {
 
       await tx.insert(batchStageHistory).values({
         batchId: batch.id,
+        batchNumber: nextBatchNumber,
         stageId: nextStage.id,
         qtyIn: rawProcessed,
         qtyRejected: rawRejected,
@@ -993,6 +1019,8 @@ export async function advanceBatch(params: {
         details: JSON.stringify({
           fromStage: currentStage.name,
           toStage: nextStage.name,
+          previousBatchNumber,
+          batchNumber: nextBatchNumber,
           materialCode: material?.code,
           quantity: batch.quantity,
           partName: assignedPartName,
@@ -1081,6 +1109,138 @@ export async function advanceBatch(params: {
     if (error instanceof DomainError) throw error;
     console.error('Database transaction failed in advanceBatch:', error);
     throw new Error('Failed to advance batch stage.', { cause: error });
+  }
+}
+
+export async function updateStageBatchNumber(params: {
+  batchId: string;
+  stageId?: number;
+  batchNumber: string;
+  note?: string;
+  userId: number;
+}) {
+  const trimmedBatchNumber = params.batchNumber?.trim() || '';
+  if (!trimmedBatchNumber) {
+    throw new DomainError('Batch number cannot be empty.');
+  }
+  if (trimmedBatchNumber.length > 100) {
+    throw new DomainError('Batch number must be 100 characters or fewer.');
+  }
+
+  const trimmedNote = params.note?.trim() || null;
+
+  try {
+    return await db.transaction(async (tx) => {
+      const batchRows = await tx
+        .select()
+        .from(batches)
+        .where(eq(batches.id, params.batchId))
+        .limit(1);
+      const batch = batchRows[0];
+      if (!batch) {
+        throw new DomainError('Batch not found.', 404);
+      }
+
+      const targetStageId = params.stageId ?? batch.currentStageId;
+      const stageRows = await tx
+        .select()
+        .from(stages)
+        .where(eq(stages.id, targetStageId))
+        .limit(1);
+      const targetStage = stageRows[0];
+      if (!targetStage) {
+        throw new DomainError('Production stage not found.', 404);
+      }
+
+      const historyRows = await tx
+        .select()
+        .from(batchStageHistory)
+        .where(
+          and(
+            eq(batchStageHistory.batchId, batch.id),
+            eq(batchStageHistory.stageId, targetStage.id)
+          )
+        )
+        .orderBy(desc(batchStageHistory.movedAt), desc(batchStageHistory.id))
+        .limit(1);
+      const existingHistory = historyRows[0] ?? null;
+
+      if (!existingHistory && targetStage.id !== batch.currentStageId) {
+        throw new DomainError(
+          `Batch has not reached ${targetStage.name} yet. Enter its batch number when advancing to that stage.`
+        );
+      }
+
+      const now = new Date();
+      const previousBatchNumber =
+        existingHistory?.batchNumber?.trim() || batch.batchNumber?.trim() || batch.id;
+
+      if (existingHistory) {
+        const nextNote = trimmedNote
+          ? existingHistory.note
+            ? `${existingHistory.note} · Batch No. updated (${trimmedBatchNumber}: ${trimmedNote})`
+            : trimmedNote
+          : existingHistory.note;
+
+        await tx
+          .update(batchStageHistory)
+          .set({
+            batchNumber: trimmedBatchNumber,
+            note: nextNote,
+          })
+          .where(eq(batchStageHistory.id, existingHistory.id));
+      } else {
+        await tx.insert(batchStageHistory).values({
+          batchId: batch.id,
+          batchNumber: trimmedBatchNumber,
+          stageId: targetStage.id,
+          qtyIn: null,
+          qtyRejected: 0,
+          qtyOut: null,
+          rejectionReason: null,
+          movedAt: now,
+          movedBy: params.userId,
+          note: trimmedNote || `Batch number set to ${trimmedBatchNumber} at ${targetStage.name}`,
+        });
+      }
+
+      let updatedBatch = batch;
+      if (targetStage.id === batch.currentStageId) {
+        const [saved] = await tx
+          .update(batches)
+          .set({ batchNumber: trimmedBatchNumber })
+          .where(eq(batches.id, batch.id))
+          .returning();
+        if (saved) updatedBatch = saved;
+      }
+
+      await tx.insert(auditLog).values({
+        userId: params.userId,
+        action: 'UPDATE_STAGE_BATCH_NUMBER',
+        entity: 'batch',
+        entityId: batch.id,
+        details: JSON.stringify({
+          stageId: targetStage.id,
+          stageName: targetStage.name,
+          stageSequence: targetStage.sequence,
+          previousBatchNumber,
+          newBatchNumber: trimmedBatchNumber,
+          note: trimmedNote,
+        }),
+        timestamp: now,
+      });
+
+      return {
+        batch: updatedBatch,
+        stage: targetStage,
+        previousBatchNumber,
+        batchNumber: trimmedBatchNumber,
+      };
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database transaction failed in updateStageBatchNumber:', error);
+    throw new Error('Failed to update stage batch number.', { cause: error });
   }
 }
 
@@ -1211,25 +1371,26 @@ export async function evaluatePartReorderAlert(
 
 export async function getAllPartsWithStock(includeInactive = false) {
   try {
-    const partRows = includeInactive
-      ? await db.select().from(parts).orderBy(asc(parts.code))
-      : await db
-          .select()
-          .from(parts)
-          .where(eq(parts.active, true))
-          .orderBy(asc(parts.code));
-
-    const ledgerRows = await db
-      .select({
-        partId: partStockMovements.partId,
-        receipts: sql<number>`COALESCE(SUM(CASE WHEN ${partStockMovements.type} = 'receipt' THEN ${partStockMovements.quantity} ELSE 0 END), 0)::double precision`,
-        issues: sql<number>`COALESCE(SUM(CASE WHEN ${partStockMovements.type} = 'issue' THEN ${partStockMovements.quantity} ELSE 0 END), 0)::double precision`,
-        adjustments: sql<number>`COALESCE(SUM(CASE WHEN ${partStockMovements.type} = 'adjustment' THEN ${partStockMovements.quantity} ELSE 0 END), 0)::double precision`,
-        currentStock: sql<number>`COALESCE(SUM(CASE WHEN ${partStockMovements.type} = 'receipt' THEN ${partStockMovements.quantity} WHEN ${partStockMovements.type} = 'issue' THEN -${partStockMovements.quantity} WHEN ${partStockMovements.type} = 'adjustment' THEN ${partStockMovements.quantity} ELSE 0 END), 0)::double precision`,
-        lastMovementDate: sql<string | null>`MAX(${partStockMovements.movementDate})`,
-      })
-      .from(partStockMovements)
-      .groupBy(partStockMovements.partId);
+    const [partRows, ledgerRows] = await Promise.all([
+      includeInactive
+        ? db.select().from(parts).orderBy(asc(parts.code))
+        : db
+            .select()
+            .from(parts)
+            .where(eq(parts.active, true))
+            .orderBy(asc(parts.code)),
+      db
+        .select({
+          partId: partStockMovements.partId,
+          receipts: sql<number>`COALESCE(SUM(CASE WHEN ${partStockMovements.type} = 'receipt' THEN ${partStockMovements.quantity} ELSE 0 END), 0)::double precision`,
+          issues: sql<number>`COALESCE(SUM(CASE WHEN ${partStockMovements.type} = 'issue' THEN ${partStockMovements.quantity} ELSE 0 END), 0)::double precision`,
+          adjustments: sql<number>`COALESCE(SUM(CASE WHEN ${partStockMovements.type} = 'adjustment' THEN ${partStockMovements.quantity} ELSE 0 END), 0)::double precision`,
+          currentStock: sql<number>`COALESCE(SUM(CASE WHEN ${partStockMovements.type} = 'receipt' THEN ${partStockMovements.quantity} WHEN ${partStockMovements.type} = 'issue' THEN -${partStockMovements.quantity} WHEN ${partStockMovements.type} = 'adjustment' THEN ${partStockMovements.quantity} ELSE 0 END), 0)::double precision`,
+          lastMovementDate: sql<string | null>`MAX(${partStockMovements.movementDate})`,
+        })
+        .from(partStockMovements)
+        .groupBy(partStockMovements.partId),
+    ]);
 
     const ledgerMap = new Map(ledgerRows.map((r) => [r.partId, r]));
 
@@ -1260,30 +1421,59 @@ export async function bulkImportMaterialsWithOpeningStock(params: {
     reorderLevel: number;
     qty: number;
   }[];
+  existingItems?: {
+    id: number;
+    code: string;
+    unit: string;
+    qty: number;
+  }[];
   skippedCodes: string[];
   userId: number;
 }) {
   return await db.transaction(async (tx) => {
-    const inserted = await tx
-      .insert(materials)
-      .values(
-        params.items.map((item) => ({
-          code: item.code,
-          name: item.name,
-          unit: item.unit,
-          reorderLevel: item.reorderLevel,
-          active: true,
-        }))
-      )
-      .returning();
+    const inserted =
+      params.items.length > 0
+        ? await tx
+            .insert(materials)
+            .values(
+              params.items.map((item) => ({
+                code: item.code,
+                name: item.name,
+                unit: item.unit,
+                reorderLevel: item.reorderLevel,
+                active: true,
+              }))
+            )
+            .returning()
+        : [];
 
     const itemByCode = new Map(params.items.map((it) => [it.code, it]));
-    const itemsWithOpening = inserted.filter(
-      (mat) => (itemByCode.get(mat.code)?.qty ?? 0) > 0
-    );
+    const newItemsWithQty = inserted
+      .map((mat) => ({
+        materialId: mat.id,
+        code: mat.code,
+        unit: mat.unit,
+        qty: itemByCode.get(mat.code)?.qty ?? 0,
+        isNewMaterial: true,
+      }))
+      .filter((entry) => entry.qty > 0);
 
+    const existingItemsWithQty = (params.existingItems ?? [])
+      .filter((it) => it.qty > 0)
+      .map((it) => ({
+        materialId: it.id,
+        code: it.code,
+        unit: it.unit,
+        qty: it.qty,
+        isNewMaterial: false,
+      }));
+
+    const batchTargets = [...newItemsWithQty, ...existingItemsWithQty];
+    const createdBatchIds: string[] = [];
     let openingCount = 0;
-    if (itemsWithOpening.length > 0) {
+    let existingBatchCount = 0;
+
+    if (batchTargets.length > 0) {
       const now = new Date();
       const activeStages = await tx
         .select()
@@ -1292,71 +1482,88 @@ export async function bulkImportMaterialsWithOpeningStock(params: {
         .orderBy(asc(stages.sequence), asc(stages.id));
       const stage1 = activeStages[0] ?? null;
 
-      // Reserve contiguous batch IDs if Stage 01 exists
-      let nextSeq = 1;
+      if (!stage1) {
+        throw new DomainError(
+          'Cannot create batches for uploaded raw materials because no active production stage is configured.'
+        );
+      }
+
       const y = now.getUTCFullYear();
       const m = String(now.getUTCMonth() + 1).padStart(2, '0');
       const d = String(now.getUTCDate()).padStart(2, '0');
       const prefix = `BATCH-${y}${m}${d}-`;
-      if (stage1) {
-        const existingBatch = await tx
-          .select({ id: batches.id })
-          .from(batches)
-          .where(sql`${batches.id} LIKE ${prefix + '%'}`)
-          .orderBy(desc(batches.id))
-          .limit(1);
-        if (existingBatch.length > 0) {
-          const parsed = Number.parseInt(existingBatch[0].id.slice(prefix.length), 10);
-          if (Number.isFinite(parsed) && parsed >= 1) {
-            nextSeq = parsed + 1;
-          }
+      let nextSeq = 1;
+
+      const existingBatch = await tx
+        .select({ id: batches.id })
+        .from(batches)
+        .where(sql`${batches.id} LIKE ${prefix + '%'}`)
+        .orderBy(desc(batches.id))
+        .limit(1);
+      if (existingBatch.length > 0) {
+        const parsed = Number.parseInt(existingBatch[0].id.slice(prefix.length), 10);
+        if (Number.isFinite(parsed) && parsed >= 1) {
+          nextSeq = parsed + 1;
         }
       }
 
-      for (const mat of itemsWithOpening) {
-        const qty = itemByCode.get(mat.code)?.qty ?? 0;
-        if (qty <= 0) continue;
+      for (const target of batchTargets) {
+        const summary = target.isNewMaterial
+          ? { movementCount: 0 }
+          : await getMaterialStockSummary(tx, target.materialId);
+        const isOpening = summary.movementCount === 0;
 
-        let batchId: string | null = null;
-        if (stage1) {
-          batchId = `${prefix}${String(nextSeq).padStart(4, '0')}`;
-          nextSeq += 1;
+        const batchId = `${prefix}${String(nextSeq).padStart(4, '0')}`;
+        nextSeq += 1;
+        createdBatchIds.push(batchId);
 
-          await tx.insert(batches).values({
-            id: batchId,
-            materialId: mat.id,
-            currentStageId: stage1.id,
-            quantity: qty,
-            unit: mat.unit,
-            note: 'Opening Stock (Bulk Import)',
-            createdAt: now,
-            createdBy: params.userId,
-          });
+        await tx.insert(batches).values({
+          id: batchId,
+          batchNumber: batchId,
+          materialId: target.materialId,
+          currentStageId: stage1.id,
+          quantity: target.qty,
+          unit: target.unit,
+          note: isOpening
+            ? 'Opening Stock (Bulk Import)'
+            : 'Bulk Material Upload (New Batch)',
+          createdAt: now,
+          createdBy: params.userId,
+        });
 
-          await tx.insert(batchStageHistory).values({
-            batchId,
-            stageId: stage1.id,
-            movedAt: now,
-            movedBy: params.userId,
-            note: 'Opening Stock imported via bulk CSV/Excel upload',
-          });
-        }
+        await tx.insert(batchStageHistory).values({
+          batchId,
+          batchNumber: batchId,
+          stageId: stage1.id,
+          movedAt: now,
+          movedBy: params.userId,
+          note: isOpening
+            ? 'Opening Stock imported via bulk CSV/Excel upload'
+            : 'Raw material received into new batch via bulk CSV/Excel upload',
+        });
 
         await tx.insert(stockMovements).values({
-          materialId: mat.id,
+          materialId: target.materialId,
           type: 'receipt',
-          quantity: qty,
-          unit: mat.unit,
+          quantity: target.qty,
+          unit: target.unit,
           batchId,
-          isOpening: true,
-          reason: 'Opening Stock',
+          isOpening,
+          reason: isOpening ? 'Opening Stock' : 'Stock Receipt',
           movementDate: now,
           createdAt: now,
           userId: params.userId,
-          note: 'Bulk import opening stock',
+          note: isOpening
+            ? 'Bulk import opening stock'
+            : 'Bulk import stock receipt (new batch)',
         });
 
+        await evaluateReorderAlert(tx, target.materialId, params.userId);
+
         openingCount += 1;
+        if (!target.isNewMaterial) {
+          existingBatchCount += 1;
+        }
       }
     }
 
@@ -1364,16 +1571,21 @@ export async function bulkImportMaterialsWithOpeningStock(params: {
       userId: params.userId,
       action: 'BULK_IMPORT_MATERIALS',
       entity: 'material',
-      entityId: `${inserted.length} items`,
+      entityId: `${inserted.length} new, ${createdBatchIds.length} batches`,
       details: JSON.stringify({
         insertedCount: inserted.length,
         openingStockCount: openingCount,
+        existingBatchCount,
+        createdBatchIds,
         skippedCount: params.skippedCodes.length,
-        codes: inserted.map((m) => m.code),
+        codes: [
+          ...inserted.map((m) => m.code),
+          ...existingItemsWithQty.map((m) => m.code),
+        ],
       }),
     });
 
-    return { inserted, openingCount };
+    return { inserted, openingCount, existingBatchCount, createdBatchIds };
   });
 }
 
@@ -1385,32 +1597,44 @@ export async function bulkImportPartsWithOpeningStock(params: {
     reorderLevel: number;
     qty: number;
   }[];
+  existingItems?: {
+    id: number;
+    code: string;
+    unit: string;
+    qty: number;
+  }[];
   skippedCodes: string[];
   userId: number;
 }) {
   const result = await db.transaction(async (tx) => {
-    const inserted = await tx
-      .insert(parts)
-      .values(
-        params.items.map((item) => ({
-          code: item.code,
-          name: item.name,
-          unit: item.unit,
-          reorderLevel: item.reorderLevel,
-          active: true,
-        }))
-      )
-      .returning();
+    const inserted =
+      params.items.length > 0
+        ? await tx
+            .insert(parts)
+            .values(
+              params.items.map((item) => ({
+                code: item.code,
+                name: item.name,
+                unit: item.unit,
+                reorderLevel: item.reorderLevel,
+                active: true,
+              }))
+            )
+            .returning()
+        : [];
 
     const itemByCode = new Map(params.items.map((it) => [it.code, it]));
     const now = new Date();
     let openingCount = 0;
+    let existingStockCount = 0;
+    const touchedPartIds = new Set<number>();
 
-    const movementValues = inserted
+    const newMovementValues = inserted
       .map((part) => {
         const qty = itemByCode.get(part.code)?.qty ?? 0;
         if (qty <= 0) return null;
         openingCount += 1;
+        touchedPartIds.add(part.id);
         return {
           partId: part.id,
           type: 'receipt',
@@ -1426,8 +1650,43 @@ export async function bulkImportPartsWithOpeningStock(params: {
       })
       .filter((v): v is NonNullable<typeof v> => v !== null);
 
-    if (movementValues.length > 0) {
-      await tx.insert(partStockMovements).values(movementValues);
+    const existingMovementValues: {
+      partId: number;
+      type: string;
+      quantity: number;
+      batchId: null;
+      isOpening: boolean;
+      reason: string;
+      movementDate: Date;
+      createdAt: Date;
+      userId: number;
+      note: string;
+    }[] = [];
+
+    for (const existingItem of params.existingItems ?? []) {
+      if (existingItem.qty <= 0) continue;
+      const summary = await getPartStockSummary(tx, existingItem.id);
+      const isOpening = summary.movementCount === 0;
+      existingStockCount += 1;
+      openingCount += 1;
+      touchedPartIds.add(existingItem.id);
+      existingMovementValues.push({
+        partId: existingItem.id,
+        type: 'receipt',
+        quantity: existingItem.qty,
+        batchId: null,
+        isOpening,
+        reason: isOpening ? 'Opening Stock' : 'Stock Receipt',
+        movementDate: now,
+        createdAt: now,
+        userId: params.userId,
+        note: 'Bulk upload cut parts inventory',
+      });
+    }
+
+    const allMovementValues = [...newMovementValues, ...existingMovementValues];
+    if (allMovementValues.length > 0) {
+      await tx.insert(partStockMovements).values(allMovementValues);
     }
 
     const queuedEmails: {
@@ -1438,22 +1697,19 @@ export async function bulkImportPartsWithOpeningStock(params: {
     }[] = [];
     let reorderAlertCount = 0;
 
-    for (const part of inserted) {
-      const qty = itemByCode.get(part.code)?.qty ?? 0;
-      if (part.reorderLevel > 0 && qty <= part.reorderLevel) {
-        const alertOutcome = await evaluatePartReorderAlert(
-          tx,
-          part.id,
-          params.userId
-        );
-        if (alertOutcome.alertTriggered) {
-          reorderAlertCount += 1;
-          if (alertOutcome.emailQueuedForDispatch) {
-            queuedEmails.push({
-              partId: part.id,
-              ...alertOutcome.emailQueuedForDispatch,
-            });
-          }
+    for (const partId of touchedPartIds) {
+      const alertOutcome = await evaluatePartReorderAlert(
+        tx,
+        partId,
+        params.userId
+      );
+      if (alertOutcome.alertTriggered) {
+        reorderAlertCount += 1;
+        if (alertOutcome.emailQueuedForDispatch) {
+          queuedEmails.push({
+            partId,
+            ...alertOutcome.emailQueuedForDispatch,
+          });
         }
       }
     }
@@ -1462,17 +1718,27 @@ export async function bulkImportPartsWithOpeningStock(params: {
       userId: params.userId,
       action: 'BULK_IMPORT_PARTS',
       entity: 'part',
-      entityId: `${inserted.length} items`,
+      entityId: `${inserted.length} new, ${existingStockCount} inventory receipts`,
       details: JSON.stringify({
         insertedCount: inserted.length,
         openingStockCount: openingCount,
+        existingStockCount,
         reorderAlertCount,
         skippedCount: params.skippedCodes.length,
-        codes: inserted.map((p) => p.code),
+        codes: [
+          ...inserted.map((p) => p.code),
+          ...(params.existingItems ?? []).filter((e) => e.qty > 0).map((e) => e.code),
+        ],
       }),
     });
 
-    return { inserted, openingCount, reorderAlertCount, queuedEmails };
+    return {
+      inserted,
+      openingCount,
+      existingStockCount,
+      reorderAlertCount,
+      queuedEmails,
+    };
   });
 
   for (const email of result.queuedEmails) {
@@ -1498,6 +1764,7 @@ export async function bulkImportPartsWithOpeningStock(params: {
   return {
     inserted: result.inserted,
     openingCount: result.openingCount,
+    existingStockCount: result.existingStockCount,
     reorderAlertCount: result.reorderAlertCount,
   };
 }
@@ -1508,6 +1775,12 @@ export interface BulkStockUpdateInputRow {
   productName?: string;
   quantity: number;
   unit?: string;
+  batchNumber?: string;
+  partName?: string;
+  supplierName?: string;
+  invoiceNumber?: string;
+  invoiceDate?: string;
+  note?: string;
 }
 
 export interface BulkStockUpdateResult {
@@ -1515,6 +1788,7 @@ export interface BulkStockUpdateResult {
   updatedCount: number;
   materialUpdatedCount: number;
   partUpdatedCount: number;
+  createdBatchesCount: number;
   updatedItems: {
     itemCode: string;
     productName: string;
@@ -1597,6 +1871,7 @@ export async function bulkUpdateStockFromUpload(params: {
     }[] = [];
     let materialUpdatedCount = 0;
     let partUpdatedCount = 0;
+    let createdBatchesCount = 0;
     let reorderAlertCount = 0;
 
     for (let i = 0; i < params.rows.length; i += 1) {
@@ -1664,6 +1939,8 @@ export async function bulkUpdateStockFromUpload(params: {
         continue;
       }
 
+      const rowNote = rawRow.note?.trim() || 'Bulk Stock Update Upload';
+
       if (matchedMaterial) {
         const summary = await getMaterialStockSummary(tx, matchedMaterial.id);
         const effectiveUnit = normalizedUnit ?? matchedMaterial.unit;
@@ -1680,27 +1957,41 @@ export async function bulkUpdateStockFromUpload(params: {
           }
         }
 
+        if (params.movementType === 'receipt' && !stage1) {
+          throw new DomainError(
+            'Cannot create new production batches for Raw Materials because no active production stage is configured.'
+          );
+        }
+
         const isOpening =
           params.movementType === 'receipt' && summary.movementCount === 0;
         let createdBatchId: string | null = null;
 
         if (params.movementType === 'receipt' && stage1) {
           createdBatchId = `${batchPrefix}${String(nextBatchSeq).padStart(4, '0')}`;
+          const rowBatchNumber = rawRow.batchNumber?.trim() || createdBatchId;
           nextBatchSeq += 1;
+          createdBatchesCount += 1;
 
           await tx.insert(batches).values({
             id: createdBatchId,
+            batchNumber: rowBatchNumber,
             materialId: matchedMaterial.id,
             currentStageId: stage1.id,
             quantity: qty,
             unit: effectiveUnit,
-            note: 'Bulk Stock Update Upload',
+            partName: rawRow.partName?.trim() || null,
+            supplierName: rawRow.supplierName?.trim() || null,
+            invoiceNumber: rawRow.invoiceNumber?.trim() || null,
+            invoiceDate: rawRow.invoiceDate?.trim() || null,
+            note: rowNote,
             createdAt: now,
             createdBy: params.userId,
           });
 
           await tx.insert(batchStageHistory).values({
             batchId: createdBatchId,
+            batchNumber: rowBatchNumber,
             stageId: stage1.id,
             qtyIn: null,
             qtyRejected: 0,
@@ -1708,7 +1999,10 @@ export async function bulkUpdateStockFromUpload(params: {
             rejectionReason: null,
             movedAt: now,
             movedBy: params.userId,
-            note: 'Bulk Stock Update Upload',
+            supplierName: rawRow.supplierName?.trim() || null,
+            invoiceNumber: rawRow.invoiceNumber?.trim() || null,
+            invoiceDate: rawRow.invoiceDate?.trim() || null,
+            note: rowNote,
           });
         }
 
@@ -1728,7 +2022,7 @@ export async function bulkUpdateStockFromUpload(params: {
           movementDate: params.movementDate,
           createdAt: now,
           userId: params.userId,
-          note: 'Bulk Stock Update Upload',
+          note: rowNote,
         });
 
         const alertOutcome = await evaluateReorderAlert(
@@ -1791,7 +2085,7 @@ export async function bulkUpdateStockFromUpload(params: {
           movementDate: params.movementDate,
           createdAt: now,
           userId: params.userId,
-          note: 'Bulk Stock Update Upload',
+          note: rowNote,
         });
 
         const alertOutcome = await evaluatePartReorderAlert(
@@ -1833,6 +2127,7 @@ export async function bulkUpdateStockFromUpload(params: {
         updatedCount: updatedItems.length,
         materialUpdatedCount,
         partUpdatedCount,
+        createdBatchesCount,
         skippedCount: skippedRows.length,
         skippedCodes: skippedRows.map((s) => s.itemCode),
         note: 'Bulk Stock Update Upload',
@@ -1845,6 +2140,7 @@ export async function bulkUpdateStockFromUpload(params: {
       updatedCount: updatedItems.length,
       materialUpdatedCount,
       partUpdatedCount,
+      createdBatchesCount,
       updatedItems,
       skippedRows,
       reorderAlertCount,
@@ -1877,10 +2173,464 @@ export async function bulkUpdateStockFromUpload(params: {
     updatedCount: txOutcome.updatedCount,
     materialUpdatedCount: txOutcome.materialUpdatedCount,
     partUpdatedCount: txOutcome.partUpdatedCount,
+    createdBatchesCount: txOutcome.createdBatchesCount,
     updatedItems: txOutcome.updatedItems,
     skippedRows: txOutcome.skippedRows,
     reorderAlertCount: txOutcome.reorderAlertCount,
   };
 }
+
+export interface BulkNewProductInputRow {
+  rowNumber?: number;
+  itemCode: string;
+  productName: string;
+  productType: 'material' | 'part';
+  unit?: string;
+  reorderLevel?: number;
+  openingQty?: number;
+  batchNumber?: string;
+  supplierName?: string;
+  invoiceNumber?: string;
+  invoiceDate?: string;
+  note?: string;
+}
+
+export interface BulkNewProductResult {
+  createdCount: number;
+  materialCreatedCount: number;
+  partCreatedCount: number;
+  createdBatchesCount: number;
+  cutPartsInventoryCount: number;
+  createdItems: {
+    itemCode: string;
+    productName: string;
+    entityType: 'material' | 'part';
+    openingQty: number;
+    unit: string;
+    reorderLevel: number;
+    batchId: string | null;
+    batchNumber: string | null;
+    destination: string;
+  }[];
+  skippedRows: {
+    rowNumber: number;
+    itemCode: string;
+    reason: string;
+  }[];
+  reorderAlertCount: number;
+}
+
+export async function bulkCreateProductsFromUpload(params: {
+  rows: BulkNewProductInputRow[];
+  movementDate: Date;
+  userId: number;
+}): Promise<BulkNewProductResult> {
+  if (!Array.isArray(params.rows) || params.rows.length === 0) {
+    throw new DomainError('No product rows provided for creation.');
+  }
+
+  const now = new Date();
+  const y = now.getUTCFullYear();
+  const m = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(now.getUTCDate()).padStart(2, '0');
+  const batchPrefix = `BATCH-${y}${m}${d}-`;
+
+  const txOutcome = await db.transaction(async (tx) => {
+    const [existingMaterials, existingParts, activeStages] = await Promise.all([
+      tx.select({ code: materials.code }).from(materials),
+      tx.select({ code: parts.code }).from(parts),
+      tx
+        .select()
+        .from(stages)
+        .where(eq(stages.active, true))
+        .orderBy(asc(stages.sequence), asc(stages.id)),
+    ]);
+
+    const existingMaterialCodes = new Set(
+      existingMaterials.map((mat) => mat.code.trim().toUpperCase())
+    );
+    const existingPartCodes = new Set(
+      existingParts.map((part) => part.code.trim().toUpperCase())
+    );
+    const seenInUpload = new Set<string>();
+    const stage1 = activeStages[0] ?? null;
+
+    let nextBatchSeq = 1;
+    if (stage1) {
+      const existingBatch = await tx
+        .select({ id: batches.id })
+        .from(batches)
+        .where(sql`${batches.id} LIKE ${batchPrefix + '%'}`)
+        .orderBy(desc(batches.id))
+        .limit(1);
+      if (existingBatch.length > 0) {
+        const parsedSeq = Number.parseInt(
+          existingBatch[0].id.slice(batchPrefix.length),
+          10
+        );
+        if (Number.isFinite(parsedSeq) && parsedSeq >= 1) {
+          nextBatchSeq = parsedSeq + 1;
+        }
+      }
+    }
+
+    const createdItems: BulkNewProductResult['createdItems'] = [];
+    const skippedRows: BulkNewProductResult['skippedRows'] = [];
+    const queuedEmails: {
+      entityType: 'material' | 'part';
+      entityId: number;
+      recipients: string[];
+      subject: string;
+      body: string;
+    }[] = [];
+
+    let materialCreatedCount = 0;
+    let partCreatedCount = 0;
+    let createdBatchesCount = 0;
+    let cutPartsInventoryCount = 0;
+    let reorderAlertCount = 0;
+
+    for (let i = 0; i < params.rows.length; i += 1) {
+      const raw = params.rows[i];
+      const rowNumber = raw.rowNumber ?? i + 1;
+      const itemCode = String(raw.itemCode ?? '').trim().toUpperCase();
+      const productName = String(raw.productName ?? '').trim();
+      const productType = raw.productType === 'material' ? 'material' : 'part';
+      const defaultUnit = productType === 'material' ? 'kg' : 'qty';
+      const rawUnitStr =
+        raw.unit !== undefined && raw.unit !== null && String(raw.unit).trim() !== ''
+          ? String(raw.unit).trim()
+          : defaultUnit;
+      const normalizedUnit = normalizeMaterialUnit(rawUnitStr);
+      const reorderLevel =
+        raw.reorderLevel === undefined || raw.reorderLevel === null
+          ? 0
+          : Number(raw.reorderLevel);
+      const openingQty =
+        raw.openingQty === undefined || raw.openingQty === null
+          ? 0
+          : Number(raw.openingQty);
+      const customBatchNo = raw.batchNumber?.trim() || '';
+
+      if (!itemCode) {
+        skippedRows.push({
+          rowNumber,
+          itemCode: '(blank)',
+          reason: 'Missing Item Code.',
+        });
+        continue;
+      }
+
+      if (!productName) {
+        skippedRows.push({
+          rowNumber,
+          itemCode,
+          reason: 'Missing Product Name.',
+        });
+        continue;
+      }
+
+      if (!normalizedUnit) {
+        skippedRows.push({
+          rowNumber,
+          itemCode,
+          reason: `Unsupported unit "${rawUnitStr}" (allowed: ${MATERIAL_UNITS.join(', ')}).`,
+        });
+        continue;
+      }
+
+      if (!Number.isFinite(reorderLevel) || reorderLevel < 0) {
+        skippedRows.push({
+          rowNumber,
+          itemCode,
+          reason: 'Reorder Level must be 0 or greater.',
+        });
+        continue;
+      }
+
+      if (!Number.isFinite(openingQty) || openingQty < 0) {
+        skippedRows.push({
+          rowNumber,
+          itemCode,
+          reason: 'Opening Qty must be 0 or greater.',
+        });
+        continue;
+      }
+
+      if (customBatchNo.length > 100) {
+        skippedRows.push({
+          rowNumber,
+          itemCode,
+          reason: 'Batch Number must be 100 characters or fewer.',
+        });
+        continue;
+      }
+
+      if (seenInUpload.has(itemCode)) {
+        skippedRows.push({
+          rowNumber,
+          itemCode,
+          reason: 'Duplicate Item Code in upload.',
+        });
+        continue;
+      }
+
+      if (existingMaterialCodes.has(itemCode)) {
+        skippedRows.push({
+          rowNumber,
+          itemCode,
+          reason: 'Item Code already exists in Raw Materials.',
+        });
+        continue;
+      }
+
+      if (existingPartCodes.has(itemCode)) {
+        skippedRows.push({
+          rowNumber,
+          itemCode,
+          reason: 'Item Code already exists in Parts Master.',
+        });
+        continue;
+      }
+
+      seenInUpload.add(itemCode);
+      const rowNote = raw.note?.trim() || 'First-Time Bulk Product Creation';
+
+      if (productType === 'material') {
+        const [insertedMat] = await tx
+          .insert(materials)
+          .values({
+            code: itemCode,
+            name: productName,
+            unit: normalizedUnit,
+            reorderLevel,
+            active: true,
+          })
+          .returning();
+
+        existingMaterialCodes.add(itemCode);
+        materialCreatedCount += 1;
+
+        let createdBatchId: string | null = null;
+        let effectiveBatchNumber: string | null = null;
+
+        if (openingQty > 0) {
+          if (!stage1) {
+            throw new DomainError(
+              'Cannot create Stage 01 batch for new Raw Material because no active production stage is configured.'
+            );
+          }
+
+          createdBatchId = `${batchPrefix}${String(nextBatchSeq).padStart(4, '0')}`;
+          effectiveBatchNumber = customBatchNo || createdBatchId;
+          nextBatchSeq += 1;
+          createdBatchesCount += 1;
+
+          await tx.insert(batches).values({
+            id: createdBatchId,
+            batchNumber: effectiveBatchNumber,
+            materialId: insertedMat.id,
+            currentStageId: stage1.id,
+            quantity: openingQty,
+            unit: normalizedUnit,
+            supplierName: raw.supplierName?.trim() || null,
+            invoiceNumber: raw.invoiceNumber?.trim() || null,
+            invoiceDate: raw.invoiceDate?.trim() || null,
+            note: rowNote,
+            createdAt: now,
+            createdBy: params.userId,
+          });
+
+          await tx.insert(batchStageHistory).values({
+            batchId: createdBatchId,
+            batchNumber: effectiveBatchNumber,
+            stageId: stage1.id,
+            qtyIn: null,
+            qtyRejected: 0,
+            qtyOut: null,
+            rejectionReason: null,
+            movedAt: now,
+            movedBy: params.userId,
+            supplierName: raw.supplierName?.trim() || null,
+            invoiceNumber: raw.invoiceNumber?.trim() || null,
+            invoiceDate: raw.invoiceDate?.trim() || null,
+            note: rowNote,
+          });
+
+          await tx.insert(stockMovements).values({
+            materialId: insertedMat.id,
+            type: 'receipt',
+            quantity: openingQty,
+            unit: normalizedUnit,
+            batchId: createdBatchId,
+            isOpening: true,
+            reason: 'Opening Stock',
+            movementDate: params.movementDate,
+            createdAt: now,
+            userId: params.userId,
+            note: rowNote,
+          });
+
+          if (reorderLevel > 0 && openingQty <= reorderLevel) {
+            const alertOutcome = await evaluateReorderAlert(
+              tx,
+              insertedMat.id,
+              params.userId
+            );
+            if (alertOutcome.alertTriggered) {
+              reorderAlertCount += 1;
+              if (alertOutcome.emailQueuedForDispatch) {
+                queuedEmails.push({
+                  entityType: 'material',
+                  entityId: insertedMat.id,
+                  ...alertOutcome.emailQueuedForDispatch,
+                });
+              }
+            }
+          }
+        }
+
+        createdItems.push({
+          itemCode: insertedMat.code,
+          productName: insertedMat.name,
+          entityType: 'material',
+          openingQty,
+          unit: normalizedUnit,
+          reorderLevel,
+          batchId: createdBatchId,
+          batchNumber: effectiveBatchNumber,
+          destination:
+            openingQty > 0
+              ? `New Material + Stage 01 Batch`
+              : 'New Material Catalog (Qty 0)',
+        });
+      } else {
+        const [insertedPart] = await tx
+          .insert(parts)
+          .values({
+            code: itemCode,
+            name: productName,
+            unit: normalizedUnit,
+            reorderLevel,
+            active: true,
+          })
+          .returning();
+
+        existingPartCodes.add(itemCode);
+        partCreatedCount += 1;
+
+        if (openingQty > 0) {
+          cutPartsInventoryCount += 1;
+          await tx.insert(partStockMovements).values({
+            partId: insertedPart.id,
+            type: 'receipt',
+            quantity: openingQty,
+            batchId: null,
+            isOpening: true,
+            reason: 'Opening Stock',
+            movementDate: params.movementDate,
+            createdAt: now,
+            userId: params.userId,
+            note: rowNote,
+          });
+
+          if (reorderLevel > 0 && openingQty <= reorderLevel) {
+            const alertOutcome = await evaluatePartReorderAlert(
+              tx,
+              insertedPart.id,
+              params.userId
+            );
+            if (alertOutcome.alertTriggered) {
+              reorderAlertCount += 1;
+              if (alertOutcome.emailQueuedForDispatch) {
+                queuedEmails.push({
+                  entityType: 'part',
+                  entityId: insertedPart.id,
+                  ...alertOutcome.emailQueuedForDispatch,
+                });
+              }
+            }
+          }
+        }
+
+        createdItems.push({
+          itemCode: insertedPart.code,
+          productName: insertedPart.name,
+          entityType: 'part',
+          openingQty,
+          unit: normalizedUnit,
+          reorderLevel,
+          batchId: null,
+          batchNumber: null,
+          destination:
+            openingQty > 0
+              ? 'New Cut Part + Cut Parts Inventory'
+              : 'New Cut Part Catalog (Qty 0)',
+        });
+      }
+    }
+
+    await tx.insert(auditLog).values({
+      userId: params.userId,
+      action: 'BULK_CREATE_NEW_PRODUCTS',
+      entity: 'catalog',
+      entityId: `${createdItems.length} created`,
+      details: JSON.stringify({
+        createdCount: createdItems.length,
+        materialCreatedCount,
+        partCreatedCount,
+        createdBatchesCount,
+        cutPartsInventoryCount,
+        skippedCount: skippedRows.length,
+        skippedCodes: skippedRows.map((s) => s.itemCode),
+      }),
+      timestamp: now,
+    });
+
+    return {
+      createdCount: createdItems.length,
+      materialCreatedCount,
+      partCreatedCount,
+      createdBatchesCount,
+      cutPartsInventoryCount,
+      createdItems,
+      skippedRows,
+      reorderAlertCount,
+      queuedEmails,
+    };
+  });
+
+  for (const email of txOutcome.queuedEmails) {
+    const emailResult = await sendAlertEmail(
+      email.recipients,
+      email.subject,
+      email.body
+    );
+    if (emailResult.sent) {
+      await db
+        .update(notifications)
+        .set({ emailSent: true })
+        .where(
+          and(
+            eq(notifications.entityType, email.entityType),
+            eq(notifications.entityId, String(email.entityId)),
+            eq(notifications.type, 'reorder_alert')
+          )
+        );
+    }
+  }
+
+  return {
+    createdCount: txOutcome.createdCount,
+    materialCreatedCount: txOutcome.materialCreatedCount,
+    partCreatedCount: txOutcome.partCreatedCount,
+    createdBatchesCount: txOutcome.createdBatchesCount,
+    cutPartsInventoryCount: txOutcome.cutPartsInventoryCount,
+    createdItems: txOutcome.createdItems,
+    skippedRows: txOutcome.skippedRows,
+    reorderAlertCount: txOutcome.reorderAlertCount,
+  };
+}
+
 
 

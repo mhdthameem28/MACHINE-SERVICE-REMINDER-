@@ -66,6 +66,7 @@ export interface PartStockRow {
 
 interface RecentBatchRow {
   id: string;
+  batchNumber?: string | null;
   quantity: number;
   partName: string | null;
   piecesQuantity: number | null;
@@ -358,20 +359,17 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
 
   const canReceive = user ? canReceiveOrAdjustStock(user.role) : false;
 
-  const stageBySequence = new Map<number, StageDistributionRow>(
-    data.stageDistribution.map((s) => [s.sequence, s])
-  );
-
-  const stage1 = stageBySequence.get(1);
-  const stage2 = stageBySequence.get(2);
-  const stage3 = stageBySequence.get(3);
-  const stage4 = stageBySequence.get(4);
+  const sortedStages = [...data.stageDistribution].sort((a, b) => a.sequence - b.sequence);
+  const finalStage = sortedStages.length > 0 ? sortedStages[sortedStages.length - 1] : undefined;
+  const inProcessStages = sortedStages.length > 1 ? sortedStages.slice(0, -1) : sortedStages;
 
   const exec: ExecutiveSummary = data.executiveSummary ?? {
-    batchesCreated: data.stageDistribution.reduce((acc, s) => acc + s.batchCount, 0),
-    completedBatches: stage4?.batchCount ?? 0,
+    batchesCreated: sortedStages.reduce((acc, s) => acc + s.batchCount, 0),
+    completedBatches: finalStage?.batchCount ?? 0,
     inProcessBatches:
-      (stage1?.batchCount ?? 0) + (stage2?.batchCount ?? 0) + (stage3?.batchCount ?? 0),
+      sortedStages.length > 1
+        ? inProcessStages.reduce((acc, s) => acc + s.batchCount, 0)
+        : 0,
     totalRejectedPieces: 0,
     productionOverTime: [],
     rejectionsByStage: [],
@@ -554,60 +552,55 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
     },
   ];
 
-  const stageCards = [
+  const stageVisualStyles = [
     {
-      key: 'stage-01',
-      title: `Plans / Stock in ${stage1?.stageName ?? 'Raw Material'}`,
-      stageLabel: 'Stage 01',
-      stage: stage1,
-      isRaw: true,
       icon: Warehouse,
-      cardClass:
-        'bg-white border-slate-200 hover:border-sky-300 hover:shadow-md',
+      cardClass: 'bg-white border-slate-200 hover:border-sky-300 hover:shadow-md',
       titleClass: 'text-slate-600',
       iconWrapClass: 'bg-sky-50 text-sky-600 border border-sky-200/70',
       badgeClass: 'bg-sky-50 text-sky-700 border border-sky-200/80',
     },
     {
-      key: 'stage-02',
-      title: `Plans / Stock in ${stage2?.stageName ?? 'Laser Cutting'}`,
-      stageLabel: 'Stage 02',
-      stage: stage2,
-      isRaw: false,
       icon: Flame,
-      cardClass:
-        'bg-white border-slate-200 hover:border-orange-300 hover:shadow-md',
+      cardClass: 'bg-white border-slate-200 hover:border-orange-300 hover:shadow-md',
       titleClass: 'text-slate-600',
       iconWrapClass: 'bg-orange-50 text-orange-600 border border-orange-200/70',
       badgeClass: 'bg-orange-50 text-orange-700 border border-orange-200/80',
     },
     {
-      key: 'stage-03',
-      title: `Plans / Stock in ${stage3?.stageName ?? 'Bending'}`,
-      stageLabel: 'Stage 03',
-      stage: stage3,
-      isRaw: false,
       icon: Scissors,
-      cardClass:
-        'bg-white border-slate-200 hover:border-violet-300 hover:shadow-md',
+      cardClass: 'bg-white border-slate-200 hover:border-violet-300 hover:shadow-md',
       titleClass: 'text-slate-600',
       iconWrapClass: 'bg-violet-50 text-violet-600 border border-violet-200/70',
       badgeClass: 'bg-violet-50 text-violet-700 border border-violet-200/80',
     },
     {
-      key: 'stage-04',
-      title: `Plans / Stock in ${stage4?.stageName ?? 'Machining'}`,
-      stageLabel: 'Stage 04',
-      stage: stage4,
-      isRaw: false,
       icon: Cog,
-      cardClass:
-        'bg-white border-slate-200 hover:border-teal-300 hover:shadow-md',
+      cardClass: 'bg-white border-slate-200 hover:border-teal-300 hover:shadow-md',
       titleClass: 'text-slate-600',
       iconWrapClass: 'bg-teal-50 text-teal-600 border border-teal-200/70',
       badgeClass: 'bg-teal-50 text-teal-700 border border-teal-200/80',
     },
+    {
+      icon: Layers,
+      cardClass: 'bg-white border-slate-200 hover:border-indigo-300 hover:shadow-md',
+      titleClass: 'text-slate-600',
+      iconWrapClass: 'bg-indigo-50 text-indigo-600 border border-indigo-200/70',
+      badgeClass: 'bg-indigo-50 text-indigo-700 border border-indigo-200/80',
+    },
   ];
+
+  const stageCards = sortedStages.map((st, idx) => {
+    const visual = stageVisualStyles[idx % stageVisualStyles.length];
+    return {
+      key: `stage-${st.stageId}`,
+      title: `Plans / Stock in ${st.stageName}`,
+      stageLabel: `Stage ${String(st.sequence).padStart(2, '0')}`,
+      stage: st,
+      isRaw: st.sequence === 1,
+      ...visual,
+    };
+  });
 
   return (
     <div className="space-y-6">
@@ -677,11 +670,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
             </span>
           </div>
           <div className="mt-1 text-xs text-slate-500">
-            Reached Stage 04 ({stage4?.stageName ?? 'Machining'})
+            {finalStage
+              ? `Reached Stage ${String(finalStage.sequence).padStart(2, '0')} (${finalStage.stageName})`
+              : 'Reached final production stage'}
           </div>
         </button>
 
-        {/* 3. In Process (Stages 01, 02, or 03) */}
+        {/* 3. In Process */}
         <button
           type="button"
           onClick={() => onNavigate('batches')}
@@ -697,7 +692,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
             {formatNumber(exec.inProcessBatches)}
           </div>
           <div className="mt-1 text-xs text-slate-500">
-            Active across Stages 01, 02 &amp; 03
+            {sortedStages.length > 1
+              ? `Active across Stages ${inProcessStages
+                  .map((s) => String(s.sequence).padStart(2, '0'))
+                  .join(', ')}`
+              : 'Active production batches'}
           </div>
         </button>
 
@@ -1285,7 +1284,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                  <th className="px-4 py-3">Batch ID</th>
+                  <th className="px-4 py-3">Batch No. / ID</th>
                   <th className="px-4 py-3">Raw Material</th>
                   <th className="px-4 py-3">Part Name</th>
                   <th className="px-4 py-3 text-right">Quantity</th>
@@ -1295,14 +1294,19 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 text-sm">
-                {data.recentBatches.map((b) => (
+                {data.recentBatches.map((b) => {
+                  const displayNo = b.batchNumber?.trim() || b.id;
+                  return (
                   <tr
                     key={b.id}
                     onClick={() => onNavigate('batch-detail', { batchId: b.id })}
                     className="border-b border-slate-200 hover:bg-slate-50 cursor-pointer transition-colors"
                   >
                     <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-900">
-                      {b.id}
+                      <div>{displayNo}</div>
+                      {displayNo !== b.id && (
+                        <div className="text-[11px] font-normal text-slate-500">ID: {b.id}</div>
+                      )}
                     </td>
                     <td className="px-4 py-3">
                       <span className="font-mono text-xs text-slate-500 mr-1.5">
@@ -1333,7 +1337,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
                       {formatDate(b.createdAt)}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

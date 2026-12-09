@@ -17,6 +17,8 @@ interface BulkImportMaterialsModalProps {
   onImported: (summary: {
     insertedCount: number;
     openingStockCount: number;
+    existingBatchCount: number;
+    createdBatchIds: string[];
     skippedCodes: string[];
   }) => void;
 }
@@ -54,7 +56,7 @@ export const BulkImportMaterialsModal: React.FC<BulkImportMaterialsModalProps> =
   const { apiFetch } = useAuth();
   const [fileName, setFileName] = useState<string | null>(null);
   const [parsedRows, setParsedRows] = useState<ParsedMaterialRow[]>([]);
-  const [skipExisting, setSkipExisting] = useState(true);
+  const [existingAction, setExistingAction] = useState<'create_batches' | 'skip'>('create_batches');
   const [parseError, setParseError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -107,6 +109,8 @@ export const BulkImportMaterialsModal: React.FC<BulkImportMaterialsModalProps> =
           'openingqty',
           'quantity',
           'stock',
+          'qtyopeningstock',
+          'qtyopening',
         ]);
 
         const code = String(codeRaw ?? '').trim().toUpperCase();
@@ -265,15 +269,20 @@ export const BulkImportMaterialsModal: React.FC<BulkImportMaterialsModalProps> =
 
   const readyRows = parsedRows.filter((r) => r.status === 'ready');
   const existingRows = parsedRows.filter((r) => r.status === 'exists');
+  const existingBatchRows = existingRows.filter((r) => r.qty > 0);
   const errorRows = parsedRows.filter(
     (r) => r.status === 'invalid' || r.status === 'duplicate'
   );
 
+  const batchesToCreateCount =
+    readyRows.filter((r) => r.qty > 0).length +
+    (existingAction === 'create_batches' ? existingBatchRows.length : 0);
+
   const canImport =
     parsedRows.length > 0 &&
     errorRows.length === 0 &&
-    readyRows.length > 0 &&
-    (skipExisting || existingRows.length === 0);
+    (readyRows.length > 0 ||
+      (existingAction === 'create_batches' && existingBatchRows.length > 0));
 
   const handleImport = async () => {
     if (!canImport) return;
@@ -281,7 +290,11 @@ export const BulkImportMaterialsModal: React.FC<BulkImportMaterialsModalProps> =
     setParseError(null);
     try {
       const payloadRows = parsedRows
-        .filter((r) => r.status === 'ready' || (!skipExisting && r.status === 'exists'))
+        .filter(
+          (r) =>
+            r.status === 'ready' ||
+            (existingAction === 'create_batches' && r.status === 'exists' && r.qty > 0)
+        )
         .map((r) => ({
           code: r.code,
           name: r.name,
@@ -293,16 +306,20 @@ export const BulkImportMaterialsModal: React.FC<BulkImportMaterialsModalProps> =
       const res = await apiFetch<{
         insertedCount: number;
         openingStockCount: number;
+        existingBatchCount?: number;
+        createdBatchIds?: string[];
         skippedCodes: string[];
       }>('/api/settings/materials/bulk-import', {
         method: 'POST',
-        body: JSON.stringify({ rows: payloadRows, skipExisting }),
+        body: JSON.stringify({ rows: payloadRows, existingAction }),
       });
 
       onImported({
         insertedCount: res.insertedCount,
         openingStockCount: res.openingStockCount ?? 0,
-        skippedCodes: res.skippedCodes,
+        existingBatchCount: res.existingBatchCount ?? 0,
+        createdBatchIds: res.createdBatchIds ?? [],
+        skippedCodes: res.skippedCodes ?? [],
       });
     } catch (err) {
       setParseError(err instanceof Error ? err.message : 'Bulk import failed');
@@ -318,7 +335,7 @@ export const BulkImportMaterialsModal: React.FC<BulkImportMaterialsModalProps> =
           <div>
             <h3 className="text-base font-bold tracking-tight text-slate-900">Bulk Import Raw Materials</h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Columns: Material Code, Material Name, Unit, Reorder Level, Qty (Opening Stock). Rows with Qty &gt; 0 automatically create Opening Stock ledger entries.
+              Columns: Material Code, Material Name, Unit, Reorder Level, Qty (Opening Stock). Raw materials with Qty &gt; 0 automatically create new Stage 01 Production Batches and stock ledger receipts.
             </p>
           </div>
           <button
@@ -388,13 +405,16 @@ export const BulkImportMaterialsModal: React.FC<BulkImportMaterialsModalProps> =
               <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
                 <div className="flex flex-wrap items-center gap-4 font-mono tabular-nums">
                   <span className="text-emerald-700 font-semibold">
-                    {readyRows.length} ready
+                    {readyRows.length} new
                   </span>
                   {existingRows.length > 0 && (
-                    <span className="text-amber-700 font-semibold">
-                      {existingRows.length} already exist
+                    <span className="text-indigo-700 font-semibold">
+                      {existingRows.length} existing ({existingBatchRows.length} with Qty &gt; 0)
                     </span>
                   )}
+                  <span className="text-slate-700 font-semibold">
+                    {batchesToCreateCount} new batch{batchesToCreateCount === 1 ? '' : 'es'}
+                  </span>
                   {errorRows.length > 0 && (
                     <span className="text-red-700 font-semibold">
                       {errorRows.length} invalid
@@ -403,15 +423,29 @@ export const BulkImportMaterialsModal: React.FC<BulkImportMaterialsModalProps> =
                 </div>
 
                 {existingRows.length > 0 && (
-                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={skipExisting}
-                      onChange={(e) => setSkipExisting(e.target.checked)}
-                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-                    />
-                    <span>Skip existing material codes</span>
-                  </label>
+                  <div className="flex flex-wrap items-center gap-3 text-xs text-slate-700">
+                    <span className="font-medium text-slate-600">Existing codes:</span>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="materialExistingAction"
+                        checked={existingAction === 'create_batches'}
+                        onChange={() => setExistingAction('create_batches')}
+                        className="text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span>Create New Stage 01 Batches</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="materialExistingAction"
+                        checked={existingAction === 'skip'}
+                        onChange={() => setExistingAction('skip')}
+                        className="text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span>Skip existing</span>
+                    </label>
+                  </div>
                 )}
               </div>
 
@@ -425,53 +459,72 @@ export const BulkImportMaterialsModal: React.FC<BulkImportMaterialsModalProps> =
                       <th className="px-3 py-2.5">Unit</th>
                       <th className="px-3 py-2.5 text-right">Reorder Level</th>
                       <th className="px-3 py-2.5 text-right">Qty (Opening)</th>
-                      <th className="px-3 py-2.5">Validation</th>
+                      <th className="px-3 py-2.5">Destination / Validation</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {parsedRows.map((row) => (
-                      <tr
-                        key={row.rowNumber}
-                        className={
-                          row.status === 'invalid' || row.status === 'duplicate'
-                            ? 'bg-red-50/60 hover:bg-red-50'
-                            : row.status === 'exists'
-                            ? 'bg-amber-50/40 hover:bg-amber-50/70'
-                            : 'hover:bg-slate-50'
-                        }
-                      >
-                        <td className="px-3 py-2 font-mono tabular-nums text-slate-500">
-                          {row.rowNumber}
-                        </td>
-                        <td className="px-3 py-2 font-mono font-semibold text-slate-900">
-                          {row.code || '—'}
-                        </td>
-                        <td className="px-3 py-2 text-slate-800">{row.name || '—'}</td>
-                        <td className="px-3 py-2 font-mono text-slate-700">
-                          {row.unit ?? row.rawUnit ?? '—'}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800">
-                          {row.reorderLevel}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-slate-900">
-                          {row.qty}
-                        </td>
-                        <td className="px-3 py-2">
-                          {row.status === 'ready' ? (
-                            <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>Ready</span>
-                            </span>
-                          ) : row.status === 'exists' ? (
-                            <span className="text-amber-700 font-medium">
-                              {skipExisting ? 'Will skip (exists)' : 'Conflict (exists)'}
-                            </span>
-                          ) : (
-                            <span className="text-red-700 font-medium">{row.reason}</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+                    {parsedRows.map((row) => {
+                      const createsExistingBatch =
+                        row.status === 'exists' &&
+                        existingAction === 'create_batches' &&
+                        row.qty > 0;
+                      return (
+                        <tr
+                          key={row.rowNumber}
+                          className={
+                            row.status === 'invalid' || row.status === 'duplicate'
+                              ? 'bg-red-50/60 hover:bg-red-50'
+                              : createsExistingBatch
+                              ? 'bg-indigo-50/40 hover:bg-indigo-50/70'
+                              : row.status === 'exists'
+                              ? 'bg-amber-50/40 hover:bg-amber-50/70'
+                              : 'hover:bg-slate-50'
+                          }
+                        >
+                          <td className="px-3 py-2 font-mono tabular-nums text-slate-500">
+                            {row.rowNumber}
+                          </td>
+                          <td className="px-3 py-2 font-mono font-semibold text-slate-900">
+                            {row.code || '—'}
+                          </td>
+                          <td className="px-3 py-2 text-slate-800">{row.name || '—'}</td>
+                          <td className="px-3 py-2 font-mono text-slate-700">
+                            {row.unit ?? row.rawUnit ?? '—'}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800">
+                            {row.reorderLevel}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-slate-900">
+                            {row.qty}
+                          </td>
+                          <td className="px-3 py-2">
+                            {row.status === 'ready' ? (
+                              <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  {row.qty > 0
+                                    ? `New Material + Stage 01 Batch (+${row.qty})`
+                                    : 'New Material (Qty 0 — no batch)'}
+                                </span>
+                              </span>
+                            ) : createsExistingBatch ? (
+                              <span className="inline-flex items-center gap-1 text-indigo-700 font-medium">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>{`Existing → New Stage 01 Batch (+${row.qty})`}</span>
+                              </span>
+                            ) : row.status === 'exists' ? (
+                              <span className="text-amber-700 font-medium">
+                                {existingAction === 'create_batches'
+                                  ? 'Will skip (Qty = 0)'
+                                  : 'Will skip (exists)'}
+                              </span>
+                            ) : (
+                              <span className="text-red-700 font-medium">{row.reason}</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -494,8 +547,18 @@ export const BulkImportMaterialsModal: React.FC<BulkImportMaterialsModalProps> =
             className="px-4 py-2 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 shadow-sm disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap transition-colors"
           >
             {submitting
-              ? 'Importing...'
-              : `Import ${readyRows.length} Material${readyRows.length === 1 ? '' : 's'}`}
+              ? 'Saving...'
+              : readyRows.length > 0 && batchesToCreateCount > 0
+              ? `Import ${readyRows.length} Material${
+                  readyRows.length === 1 ? '' : 's'
+                } & Create ${batchesToCreateCount} Batch${
+                  batchesToCreateCount === 1 ? '' : 'es'
+                }`
+              : readyRows.length > 0
+              ? `Import ${readyRows.length} Material${readyRows.length === 1 ? '' : 's'}`
+              : `Create ${batchesToCreateCount} New Stage 01 Batch${
+                  batchesToCreateCount === 1 ? '' : 'es'
+                }`}
           </button>
         </div>
       </div>

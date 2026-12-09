@@ -537,21 +537,30 @@ export const MaterialsSettingsPanel: React.FC<MaterialsSettingsPanelProps> = ({
           onClose={() => setShowBulkModal(false)}
           onImported={async (summary) => {
             setShowBulkModal(false);
-            const openingNote =
-              summary.openingStockCount > 0
-                ? ` and recorded ${summary.openingStockCount} Opening Stock ledger entr${
-                    summary.openingStockCount === 1 ? 'y' : 'ies'
+            const totalBatches =
+              summary.createdBatchIds.length > 0
+                ? summary.createdBatchIds.length
+                : summary.openingStockCount + summary.existingBatchCount;
+            const batchNote =
+              totalBatches > 0
+                ? `Created ${totalBatches} new Stage 01 production batch${
+                    totalBatches === 1 ? '' : 'es'
+                  }`
+                : '';
+            const materialPart =
+              summary.insertedCount > 0
+                ? `Imported ${summary.insertedCount} new material${
+                    summary.insertedCount === 1 ? '' : 's'
                   }`
                 : '';
             const skippedNote =
               summary.skippedCodes.length > 0
-                ? ` (${summary.skippedCodes.length} duplicate code(s) skipped)`
+                ? ` (${summary.skippedCodes.length} skipped)`
                 : '';
-            onNotice(
-              `Imported ${summary.insertedCount} material${
-                summary.insertedCount === 1 ? '' : 's'
-              }${openingNote}${skippedNote}.`
-            );
+            const summaryText =
+              [materialPart, batchNote].filter(Boolean).join(' and ') ||
+              'Bulk upload processed';
+            onNotice(`${summaryText}${skippedNote}.`);
             await onRefresh();
           }}
         />

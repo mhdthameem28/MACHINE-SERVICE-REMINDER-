@@ -11,6 +11,7 @@ import {
   FileText,
   Layers,
   Package,
+  Pencil,
   UserCheck,
   Wrench,
   X,
@@ -36,6 +37,7 @@ interface ScrapEntry {
 interface BatchDetailData {
   batch: {
     id: string;
+    batchNumber: string | null;
     materialId: number;
     materialCode: string;
     materialName: string;
@@ -61,6 +63,7 @@ interface BatchDetailData {
     stageId: number;
     stageName: string;
     stageSequence: number;
+    batchNumber: string | null;
     qtyIn: number | null;
     qtyRejected: number;
     qtyOut: number | null;
@@ -115,6 +118,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
 
   // Advance Stage Modal state
   const [promptOpen, setPromptOpen] = useState(false);
+  const [advanceBatchNumberInput, setAdvanceBatchNumberInput] = useState('');
   const [partNameInput, setPartNameInput] = useState('');
   const [issuedInput, setIssuedInput] = useState('');
   const [supplierNameInput, setSupplierNameInput] = useState('');
@@ -133,6 +137,17 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
     active: boolean;
   } | null>(null);
 
+  // Per-stage Batch Number Update Modal state
+  const [batchModalStage, setBatchModalStage] = useState<{
+    id: number;
+    name: string;
+    sequence: number;
+  } | null>(null);
+  const [batchNumberFormInput, setBatchNumberFormInput] = useState('');
+  const [batchNumberFormNote, setBatchNumberFormNote] = useState('');
+  const [batchNumberSaving, setBatchNumberSaving] = useState(false);
+  const [batchNumberError, setBatchNumberError] = useState<string | null>(null);
+
   const loadBatch = useCallback(async () => {
     setLoading(true);
     try {
@@ -150,9 +165,70 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
     loadBatch();
   }, [loadBatch]);
 
+  const openBatchNumberModal = (targetStage?: {
+    id: number;
+    name: string;
+    sequence: number;
+  }) => {
+    if (!data) return;
+    const stage = targetStage ?? {
+      id: data.batch.currentStageId,
+      name: data.batch.stageName,
+      sequence: data.batch.stageSequence,
+    };
+    const stageHistory = data.history.find((h) => h.stageId === stage.id);
+    setBatchNumberError(null);
+    setBatchNumberFormInput(
+      stageHistory?.batchNumber ?? data.batch.batchNumber ?? data.batch.id
+    );
+    setBatchNumberFormNote('');
+    setSelectedTimelineStage(null);
+    setBatchModalStage(stage);
+  };
+
+  const handleSaveBatchNumber = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!batchModalStage) return;
+    const trimmed = batchNumberFormInput.trim();
+    if (!trimmed) {
+      setBatchNumberError('Batch Number is required.');
+      return;
+    }
+    if (trimmed.length > 100) {
+      setBatchNumberError('Batch Number must be 100 characters or fewer.');
+      return;
+    }
+
+    setBatchNumberSaving(true);
+    setBatchNumberError(null);
+    setFeedback(null);
+    try {
+      await apiFetch(`/api/batches/${encodeURIComponent(batchId)}/batch-number`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          stageId: batchModalStage.id,
+          batchNumber: trimmed,
+          note: batchNumberFormNote.trim() || undefined,
+        }),
+      });
+      const updatedStageName = batchModalStage.name;
+      setBatchModalStage(null);
+      setBatchNumberFormNote('');
+      setFeedback(`Updated batch number for ${updatedStageName} to ${trimmed}.`);
+      await loadBatch();
+    } catch (err) {
+      setBatchNumberError(
+        err instanceof Error ? err.message : 'Failed to update batch number'
+      );
+    } finally {
+      setBatchNumberSaving(false);
+    }
+  };
+
   const openAdvanceModal = () => {
     if (!data?.nextStage) return;
     setPromptError(null);
+    setAdvanceBatchNumberInput(data.batch.batchNumber ?? data.batch.id);
     setPartNameInput(data.batch.partName ?? '');
     setIssuedInput(String(data.batch.quantity));
     setSupplierNameInput(data.batch.supplierName ?? '');
@@ -200,6 +276,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
         const res = await apiFetch<{
           fromStage: { name: string };
           toStage: { name: string };
+          batchNumber: string;
           issuedQuantity: number;
           remainingQuantity: number;
           remainingBatch: { id: string; quantity: number } | null;
@@ -208,6 +285,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
           method: 'POST',
           body: JSON.stringify({
             note: note.trim() || undefined,
+            batchNumber: advanceBatchNumberInput.trim() || undefined,
             partName: trimmedPart,
             quantityIssued: issuedNum,
             supplierName: supplierNameInput.trim() || undefined,
@@ -217,6 +295,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
         });
 
         setPromptOpen(false);
+        setAdvanceBatchNumberInput('');
         setPartNameInput('');
         setIssuedInput('');
         setSupplierNameInput('');
@@ -281,6 +360,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
       const res = await apiFetch<{
         fromStage: { name: string };
         toStage: { name: string };
+        batchNumber: string;
         goodQuantity: number;
         quantityRejected: number;
         reorderAlertTriggered: boolean;
@@ -288,6 +368,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
         method: 'POST',
         body: JSON.stringify({
           note: note.trim() || undefined,
+          batchNumber: advanceBatchNumberInput.trim() || undefined,
           quantityProcessed: processedNum,
           quantityRejected: rejectedNum,
           rejectionReason: rejectionReasonInput.trim() || undefined,
@@ -301,6 +382,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
       });
 
       setPromptOpen(false);
+      setAdvanceBatchNumberInput('');
       setPartNameInput('');
       setBendingInchargeInput('');
       setMachiningInchargeInput('');
@@ -407,7 +489,16 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>Back to Batches</span>
           </button>
-          <h1 className="text-2xl font-bold tracking-tight font-mono text-slate-900">{batch.id}</h1>
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-2xl font-bold tracking-tight font-mono text-slate-900">
+              {batch.batchNumber?.trim() || batch.id}
+            </h1>
+            {batch.batchNumber && batch.batchNumber.trim() !== batch.id && (
+              <span className="px-2.5 py-0.5 rounded-md bg-slate-100 border border-slate-200 font-mono text-xs text-slate-600">
+                System ID: {batch.id}
+              </span>
+            )}
+          </div>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
             <span>Created by {batch.createdByName}</span>
             <span aria-hidden="true">·</span>
@@ -420,6 +511,16 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
             )}
           </div>
         </div>
+        {userCanAdvance && (
+          <button
+            type="button"
+            onClick={() => openBatchNumberModal()}
+            className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 hover:border-indigo-300 hover:text-indigo-700 shadow-sm inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+          >
+            <Pencil className="w-3.5 h-3.5" />
+            <span>Update Batch No.</span>
+          </button>
+        )}
       </div>
 
       {/* Batch Raw Material -> Cut Part Summary Cards */}
@@ -529,7 +630,11 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
           <div className="flex items-start gap-2.5">
             <Wrench className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
             <div>
-              <div className="text-slate-500">Machining Incharge</div>
+              <div className="text-slate-500">
+                {activeStages.find((s) => s.sequence === 4)?.name
+                  ? `${activeStages.find((s) => s.sequence === 4)!.name} Incharge`
+                  : 'Stage 04 Incharge'}
+              </div>
               <div className="mt-0.5 font-semibold text-slate-900">
                 {batch.machiningInchargeName || (
                   <span className="text-slate-400 font-normal">Pending Stage 04</span>
@@ -579,26 +684,39 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
             </p>
           </div>
 
-          {userCanAdvance && nextStage && (
-            <button
-              type="button"
-              onClick={openAdvanceModal}
-              disabled={advancing}
-              className="px-4 py-2 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 shadow-sm disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-            >
-              <span>
-                {advancing ? 'Advancing...' : `Advance to ${nextStage.name}`}
-              </span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2.5">
+            {userCanAdvance && (
+              <button
+                type="button"
+                onClick={() => openBatchNumberModal()}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 hover:border-indigo-300 hover:text-indigo-700 shadow-sm inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                <span>Update {batch.stageName} Batch No.</span>
+              </button>
+            )}
 
-          {!nextStage && (
-            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold">
-              <CheckCircle2 className="w-4 h-4" />
-              <span>Final active stage reached</span>
-            </div>
-          )}
+            {userCanAdvance && nextStage && (
+              <button
+                type="button"
+                onClick={openAdvanceModal}
+                disabled={advancing}
+                className="px-4 py-2 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 shadow-sm disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <span>
+                  {advancing ? 'Advancing...' : `Advance to ${nextStage.name}`}
+                </span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            {!nextStage && (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold">
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Final active stage reached</span>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Stepper */}
@@ -607,6 +725,8 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
             const historyEntry = history.find((h) => h.stageId === st.id);
             const isCurrent = batch.currentStageId === st.id;
             const isCompleted = st.sequence < batch.stageSequence || (isCurrent && !nextStage);
+            const stageBatchNo =
+              historyEntry?.batchNumber ?? (isCurrent ? batch.batchNumber || batch.id : null);
 
             return (
               <button
@@ -636,8 +756,18 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
                   ) : null}
                 </div>
                 <div className="mt-1 text-sm font-semibold truncate">{st.name}</div>
+                {stageBatchNo && (
+                  <div
+                    className={`mt-1 text-[11px] font-mono truncate ${
+                      isCurrent ? 'text-indigo-200' : 'text-slate-600'
+                    }`}
+                    title={`Batch No: ${stageBatchNo}`}
+                  >
+                    Batch: {stageBatchNo}
+                  </div>
+                )}
                 <div
-                  className={`mt-2 text-xs font-mono tabular-nums ${
+                  className={`mt-1.5 text-xs font-mono tabular-nums ${
                     isCurrent ? 'text-slate-300' : 'text-slate-500'
                   }`}
                 >
@@ -663,6 +793,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
               <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                 <th className="px-4 py-3">Sequence</th>
                 <th className="px-4 py-3">Stage</th>
+                <th className="px-4 py-3">Batch No.</th>
                 <th className="px-4 py-3 text-right">Qty In</th>
                 <th className="px-4 py-3 text-right">Qty Rejected</th>
                 <th className="px-4 py-3 text-right">Qty Out</th>
@@ -680,6 +811,9 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
                   </td>
                   <td className="px-4 py-3 font-medium text-slate-900 whitespace-nowrap">
                     {h.stageName}
+                  </td>
+                  <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-900 whitespace-nowrap">
+                    {h.batchNumber || batch.batchNumber || batch.id}
                   </td>
                   <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
                     {formatHistoryQtyIn(h)}
@@ -728,11 +862,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
                     ) : h.inchargeName ? (
                       <div>
                         <span className="text-slate-500">
-                          {h.stageSequence === 3
-                            ? 'Bending Incharge: '
-                            : h.stageSequence === 4
-                            ? 'Machining Incharge: '
-                            : 'Incharge: '}
+                          {h.stageName ? `${h.stageName} Incharge: ` : 'Incharge: '}
                         </span>
                         <span className="font-medium text-slate-900">{h.inchargeName}</span>
                       </div>
@@ -844,6 +974,23 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
                   <span>{promptError}</span>
                 </div>
               )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                  Batch Number for {nextStage.name}
+                </label>
+                <input
+                  type="text"
+                  value={advanceBatchNumberInput}
+                  onChange={(e) => setAdvanceBatchNumberInput(e.target.value)}
+                  maxLength={100}
+                  placeholder={batch.batchNumber || batch.id}
+                  className="w-full px-3.5 py-2.5 text-sm font-mono font-normal bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
+                />
+                <div className="mt-1 text-[11px] text-slate-500">
+                  Leave as-is to keep {batch.batchNumber || batch.id}, or enter a new batch number for {nextStage.name}.
+                </div>
+              </div>
 
               {requiresPartAssignment ? (
                 <>
@@ -1106,13 +1253,13 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
                   {batch.stageSequence === 3 && (
                     <div>
                       <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                        Machining Incharge Name
+                        {nextStage.name} Incharge Name
                       </label>
                       <input
                         type="text"
                         value={machiningInchargeInput}
                         onChange={(e) => setMachiningInchargeInput(e.target.value)}
-                        placeholder="Enter operator name in charge of machining"
+                        placeholder={`Enter operator name in charge of ${nextStage.name.toLowerCase()}`}
                         className="w-full px-3.5 py-2.5 text-sm font-normal bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
                       />
                     </div>
@@ -1201,14 +1348,27 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
 
               <div className="p-6 space-y-4">
                 {!entry ? (
-                  <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 text-center">
-                    {isCurrentStage
-                      ? 'This batch is currently at this stage.'
-                      : 'Pending — this batch has not reached this stage yet.'}
+                  <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 text-center space-y-1.5">
+                    <div>
+                      {isCurrentStage
+                        ? 'This batch is currently at this stage.'
+                        : 'Pending — this batch has not reached this stage yet.'}
+                    </div>
+                    {isCurrentStage && (
+                      <div className="font-mono font-semibold text-slate-900">
+                        Batch No: {batch.batchNumber || batch.id}
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <>
                     <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Stage Batch Number</span>
+                        <span className="font-mono font-semibold text-slate-900">
+                          {entry.batchNumber || batch.batchNumber || batch.id}
+                        </span>
+                      </div>
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-slate-500">Processed By</span>
                         <span className="font-semibold text-slate-900">{entry.movedByName}</span>
@@ -1244,11 +1404,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
                       {entry.inchargeName && (
                         <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/80">
                           <span className="text-slate-500">
-                            {selectedTimelineStage.sequence === 3
-                              ? 'Bending Incharge'
-                              : selectedTimelineStage.sequence === 4
-                              ? 'Machining Incharge'
-                              : 'Incharge Name'}
+                            {`${selectedTimelineStage.name} Incharge`}
                           </span>
                           <span className="font-semibold text-slate-900">{entry.inchargeName}</span>
                         </div>
@@ -1318,7 +1474,19 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
                 )}
               </div>
 
-              <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end">
+              <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2">
+                {userCanAdvance && (entry || isCurrentStage) ? (
+                  <button
+                    type="button"
+                    onClick={() => openBatchNumberModal(selectedTimelineStage)}
+                    className="px-3.5 py-1.5 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-md hover:bg-indigo-100 inline-flex items-center gap-1.5"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Update Batch Number</span>
+                  </button>
+                ) : (
+                  <span />
+                )}
                 <button
                   type="button"
                   onClick={() => setSelectedTimelineStage(null)}
@@ -1331,6 +1499,94 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
           </div>
         );
       })()}
+
+      {/* Per-Stage Update Batch Number Modal */}
+      {batchModalStage && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50"
+          onClick={() => !batchNumberSaving && setBatchModalStage(null)}
+        >
+          <div
+            className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-mono text-slate-500">
+                  Stage {String(batchModalStage.sequence).padStart(2, '0')} · {batch.id}
+                </div>
+                <h3 className="text-base font-bold tracking-tight text-slate-900">
+                  Update Batch Number ({batchModalStage.name})
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => !batchNumberSaving && setBatchModalStage(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-100"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveBatchNumber} className="p-6 space-y-4">
+              {batchNumberError && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2 text-xs text-red-800">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <span>{batchNumberError}</span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                  Batch Number <span className="text-red-600">*</span>
+                </label>
+                <input
+                  type="text"
+                  value={batchNumberFormInput}
+                  onChange={(e) => setBatchNumberFormInput(e.target.value)}
+                  maxLength={100}
+                  required
+                  autoFocus
+                  placeholder="Enter batch number for this stage"
+                  className="w-full px-3.5 py-2.5 text-sm font-mono font-normal bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                  Update Note (optional)
+                </label>
+                <input
+                  type="text"
+                  value={batchNumberFormNote}
+                  onChange={(e) => setBatchNumberFormNote(e.target.value)}
+                  placeholder="e.g., Lot relabeled after bending inspection"
+                  className="w-full px-3.5 py-2.5 text-sm font-normal bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
+                />
+              </div>
+
+              <div className="pt-3 flex items-center justify-end gap-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setBatchModalStage(null)}
+                  disabled={batchNumberSaving}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={batchNumberSaving || !batchNumberFormInput.trim()}
+                  className="px-4 py-2 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 shadow-sm disabled:opacity-50 transition-colors"
+                >
+                  {batchNumberSaving ? 'Saving...' : 'Save Batch Number'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

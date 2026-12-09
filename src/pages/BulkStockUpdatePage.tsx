@@ -6,11 +6,15 @@ import {
   CheckCircle2,
   Download,
   FileSpreadsheet,
+  Info,
   RotateCcw,
+  Sparkles,
   UploadCloud,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { canManageSettings } from '../lib/roles';
 import { formatNumber, formatWithUnit, todayInputValue } from '../lib/format';
+import { MATERIAL_UNITS, normalizeMaterialUnit } from '../lib/units';
 import type { MaterialStockRow, PartStockRow } from './DashboardPage';
 
 export interface BulkStockUpdateResponse {
@@ -18,6 +22,7 @@ export interface BulkStockUpdateResponse {
   updatedCount: number;
   materialUpdatedCount: number;
   partUpdatedCount: number;
+  createdBatchesCount?: number;
   updatedItems: {
     itemCode: string;
     productName: string;
@@ -26,6 +31,7 @@ export interface BulkStockUpdateResponse {
     unit: string;
     newStock: number;
     batchId: string | null;
+    batchNumber?: string | null;
   }[];
   skippedRows: {
     rowNumber: number;
@@ -35,17 +41,75 @@ export interface BulkStockUpdateResponse {
   reorderAlertCount: number;
 }
 
+export interface BulkNewProductResponse {
+  createdCount: number;
+  materialCreatedCount: number;
+  partCreatedCount: number;
+  createdBatchesCount: number;
+  cutPartsInventoryCount: number;
+  createdItems: {
+    itemCode: string;
+    productName: string;
+    entityType: 'material' | 'part';
+    openingQty: number;
+    unit: string;
+    reorderLevel: number;
+    batchId: string | null;
+    batchNumber: string | null;
+    destination: string;
+  }[];
+  skippedRows: {
+    rowNumber: number;
+    itemCode: string;
+    reason: string;
+  }[];
+  reorderAlertCount: number;
+}
+
+type UploadMode = 'receipt' | 'adjustment' | 'new-products';
+
 interface ParsedStockRow {
   rowNumber: number;
   itemCode: string;
   quantity: number | null;
   rawQuantity: string;
+  unit?: string;
+  batchNumber?: string;
+  partName?: string;
+  supplierName?: string;
+  invoiceNumber?: string;
+  invoiceDate?: string;
+  note?: string;
   matchedType: 'material' | 'part' | null;
   matchedName: string | null;
   matchedCurrentStock: number | null;
   matchedDefaultUnit: string | null;
   status: 'ready' | 'not_found' | 'invalid';
   reason?: string;
+}
+
+interface ParsedNewProductRow {
+  rowNumber: number;
+  itemCode: string;
+  productName: string;
+  rawProductType: string;
+  productType: 'material' | 'part' | null;
+  rawUnit: string;
+  unit: string | null;
+  reorderLevel: number;
+  openingQty: number;
+  batchNumber?: string;
+  supplierName?: string;
+  invoiceNumber?: string;
+  invoiceDate?: string;
+  note?: string;
+  status: 'ready' | 'exists' | 'duplicate' | 'invalid';
+  reason?: string;
+}
+
+interface BulkStockUpdatePageProps {
+  onOpenBatch?: (batchId: string) => void;
+  onNavigate?: (page: string) => void;
 }
 
 function normalizeHeaderKey(key: string): string {
@@ -61,13 +125,45 @@ function pickField(row: Record<string, unknown>, aliases: string[]): unknown {
   return undefined;
 }
 
-export const BulkStockUpdatePage: React.FC = () => {
-  const { apiFetch } = useAuth();
+function parseProductType(
+  rawVal: unknown,
+  defaultType: 'material' | 'part'
+): 'material' | 'part' | null {
+  const cleaned = String(rawVal ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, '');
+  if (!cleaned) return defaultType;
+  if (
+    ['rawmaterial', 'rawmaterials', 'raw', 'material', 'materials', 'rm', 'sheet', 'sheets', 'rod', 'rods'].includes(
+      cleaned
+    )
+  ) {
+    return 'material';
+  }
+  if (
+    ['cutpart', 'cutparts', 'cutpiece', 'cutpieces', 'part', 'parts', 'plate', 'plates', 'implant', 'finished'].includes(
+      cleaned
+    )
+  ) {
+    return 'part';
+  }
+  return null;
+}
+
+export const BulkStockUpdatePage: React.FC<BulkStockUpdatePageProps> = ({
+  onOpenBatch,
+  onNavigate,
+}) => {
+  const { user, apiFetch } = useAuth();
+  const userIsAdmin = user ? canManageSettings(user.role) : false;
+
   const [materials, setMaterials] = useState<MaterialStockRow[]>([]);
   const [parts, setParts] = useState<PartStockRow[]>([]);
   const [loadingItems, setLoadingItems] = useState(true);
 
-  const [movementType, setMovementType] = useState<'receipt' | 'adjustment'>('receipt');
+  const [uploadMode, setUploadMode] = useState<UploadMode>('receipt');
+  const [defaultNewProductType, setDefaultNewProductType] = useState<'part' | 'material'>('part');
   const [movementDate, setMovementDate] = useState(todayInputValue());
   const [fileName, setFileName] = useState<string | null>(null);
   const [rawJsonRows, setRawJsonRows] = useState<Record<string, unknown>[]>([]);
@@ -75,6 +171,7 @@ export const BulkStockUpdatePage: React.FC = () => {
   const [parseError, setParseError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitResult, setSubmitResult] = useState<BulkStockUpdateResponse | null>(null);
+  const [newProductResult, setNewProductResult] = useState<BulkNewProductResponse | null>(null);
 
   const loadCatalog = useCallback(async () => {
     setLoadingItems(true);
@@ -108,16 +205,39 @@ export const BulkStockUpdatePage: React.FC = () => {
     [parts]
   );
 
-  const parsedRows = useMemo<ParsedStockRow[]>(() => {
-    if (rawJsonRows.length === 0) return [];
+  const parsedStockRows = useMemo<ParsedStockRow[]>(() => {
+    if (uploadMode === 'new-products' || rawJsonRows.length === 0) return [];
     return rawJsonRows.map((raw, idx) => {
       const rowNumber = idx + 1;
       const codeRaw = pickField(raw, ['itemcode', 'code', 'sku', 'materialcode', 'partcode']);
-      const qtyRaw = pickField(raw, ['quantity', 'qty', 'amount', 'stock']);
+      const qtyRaw = pickField(raw, [
+        'quantity',
+        'qty',
+        'amount',
+        'stock',
+        'openingstock',
+        'openingqty',
+        'qtyopeningstock',
+        'qtyopening',
+      ]);
+      const unitRaw = pickField(raw, ['unit', 'uom', 'unitofmeasure']);
+      const batchNoRaw = pickField(raw, ['batchnumber', 'batchno', 'batch', 'lotnumber', 'lotno']);
+      const partNameRaw = pickField(raw, ['partname', 'cutpart']);
+      const supplierRaw = pickField(raw, ['supplier', 'suppliername']);
+      const invoiceNoRaw = pickField(raw, ['invoicenumber', 'invoiceno', 'invoice']);
+      const invoiceDateRaw = pickField(raw, ['invoicedate']);
+      const noteRaw = pickField(raw, ['note', 'notes', 'remarks']);
 
       const itemCode = String(codeRaw ?? '').trim().toUpperCase();
       const rawQtyStr = String(qtyRaw ?? '').trim();
       const parsedQty = rawQtyStr === '' ? NaN : Number(qtyRaw);
+      const unit = String(unitRaw ?? '').trim() || undefined;
+      const batchNumber = String(batchNoRaw ?? '').trim() || undefined;
+      const partName = String(partNameRaw ?? '').trim() || undefined;
+      const supplierName = String(supplierRaw ?? '').trim() || undefined;
+      const invoiceNumber = String(invoiceNoRaw ?? '').trim() || undefined;
+      const invoiceDate = String(invoiceDateRaw ?? '').trim() || undefined;
+      const note = String(noteRaw ?? '').trim() || undefined;
 
       const matchedMat = itemCode ? materialMap.get(itemCode) : undefined;
       const matchedPart = itemCode && !matchedMat ? partMap.get(itemCode) : undefined;
@@ -138,6 +258,13 @@ export const BulkStockUpdatePage: React.FC = () => {
           itemCode: '',
           quantity: Number.isFinite(parsedQty) ? parsedQty : null,
           rawQuantity: rawQtyStr,
+          unit,
+          batchNumber,
+          partName,
+          supplierName,
+          invoiceNumber,
+          invoiceDate,
+          note,
           matchedType: null,
           matchedName: null,
           matchedCurrentStock: null,
@@ -153,12 +280,21 @@ export const BulkStockUpdatePage: React.FC = () => {
           itemCode,
           quantity: Number.isFinite(parsedQty) ? parsedQty : null,
           rawQuantity: rawQtyStr,
+          unit,
+          batchNumber,
+          partName,
+          supplierName,
+          invoiceNumber,
+          invoiceDate,
+          note,
           matchedType: null,
           matchedName: null,
           matchedCurrentStock: null,
           matchedDefaultUnit: null,
           status: 'not_found',
-          reason: 'Item Code not found in system (will be skipped)',
+          reason: userIsAdmin
+            ? 'Not in catalog — switch to "New Products (Create)" to add new items'
+            : 'Item Code not found in system (will be skipped)',
         };
       }
 
@@ -168,6 +304,13 @@ export const BulkStockUpdatePage: React.FC = () => {
           itemCode,
           quantity: null,
           rawQuantity: rawQtyStr,
+          unit,
+          batchNumber,
+          partName,
+          supplierName,
+          invoiceNumber,
+          invoiceDate,
+          note,
           matchedType,
           matchedName,
           matchedCurrentStock,
@@ -177,12 +320,19 @@ export const BulkStockUpdatePage: React.FC = () => {
         };
       }
 
-      if (movementType === 'receipt' && parsedQty <= 0) {
+      if (uploadMode === 'receipt' && parsedQty <= 0) {
         return {
           rowNumber,
           itemCode,
           quantity: parsedQty,
           rawQuantity: rawQtyStr,
+          unit,
+          batchNumber,
+          partName,
+          supplierName,
+          invoiceNumber,
+          invoiceDate,
+          note,
           matchedType,
           matchedName,
           matchedCurrentStock,
@@ -192,12 +342,19 @@ export const BulkStockUpdatePage: React.FC = () => {
         };
       }
 
-      if (movementType === 'adjustment' && parsedQty === 0) {
+      if (uploadMode === 'adjustment' && parsedQty === 0) {
         return {
           rowNumber,
           itemCode,
           quantity: parsedQty,
           rawQuantity: rawQtyStr,
+          unit,
+          batchNumber,
+          partName,
+          supplierName,
+          invoiceNumber,
+          invoiceDate,
+          note,
           matchedType,
           matchedName,
           matchedCurrentStock,
@@ -208,7 +365,7 @@ export const BulkStockUpdatePage: React.FC = () => {
       }
 
       if (
-        movementType === 'adjustment' &&
+        uploadMode === 'adjustment' &&
         matchedCurrentStock !== null &&
         Number((matchedCurrentStock + parsedQty).toFixed(4)) < 0
       ) {
@@ -217,6 +374,13 @@ export const BulkStockUpdatePage: React.FC = () => {
           itemCode,
           quantity: parsedQty,
           rawQuantity: rawQtyStr,
+          unit,
+          batchNumber,
+          partName,
+          supplierName,
+          invoiceNumber,
+          invoiceDate,
+          note,
           matchedType,
           matchedName,
           matchedCurrentStock,
@@ -231,6 +395,13 @@ export const BulkStockUpdatePage: React.FC = () => {
         itemCode,
         quantity: parsedQty,
         rawQuantity: rawQtyStr,
+        unit,
+        batchNumber,
+        partName,
+        supplierName,
+        invoiceNumber,
+        invoiceDate,
+        note,
         matchedType,
         matchedName,
         matchedCurrentStock,
@@ -238,12 +409,133 @@ export const BulkStockUpdatePage: React.FC = () => {
         status: 'ready',
       };
     });
-  }, [rawJsonRows, materialMap, partMap, movementType]);
+  }, [rawJsonRows, materialMap, partMap, uploadMode, userIsAdmin]);
+
+  const parsedNewProductRows = useMemo<ParsedNewProductRow[]>(() => {
+    if (uploadMode !== 'new-products' || rawJsonRows.length === 0) return [];
+    const seenInFile = new Set<string>();
+
+    return rawJsonRows.map((raw, idx) => {
+      const rowNumber = idx + 1;
+      const codeRaw = pickField(raw, ['itemcode', 'code', 'sku', 'materialcode', 'partcode']);
+      const nameRaw = pickField(raw, [
+        'productname',
+        'itemname',
+        'name',
+        'materialname',
+        'partname',
+        'description',
+      ]);
+      const typeRaw = pickField(raw, ['producttype', 'type', 'category', 'entitytype', 'kind']);
+      const unitRaw = pickField(raw, ['unit', 'uom', 'unitofmeasure']);
+      const reorderRaw = pickField(raw, ['reorderlevel', 'reorder', 'minstock', 'threshold']);
+      const qtyRaw = pickField(raw, [
+        'openingqty',
+        'openingstock',
+        'qty',
+        'quantity',
+        'stock',
+        'amount',
+        'qtyopeningstock',
+        'qtyopening',
+      ]);
+      const batchNoRaw = pickField(raw, ['batchnumber', 'batchno', 'batch', 'lotnumber', 'lotno']);
+      const supplierRaw = pickField(raw, ['supplier', 'suppliername']);
+      const invoiceNoRaw = pickField(raw, ['invoicenumber', 'invoiceno', 'invoice']);
+      const invoiceDateRaw = pickField(raw, ['invoicedate']);
+      const noteRaw = pickField(raw, ['note', 'notes', 'remarks']);
+
+      const itemCode = String(codeRaw ?? '').trim().toUpperCase();
+      const productName = String(nameRaw ?? '').trim();
+      const rawProductType = String(typeRaw ?? '').trim();
+      const productType = parseProductType(typeRaw, defaultNewProductType);
+      const rawUnitStr =
+        String(unitRaw ?? '').trim() || (productType === 'material' ? 'kg' : 'qty');
+      const normalizedUnit = normalizeMaterialUnit(rawUnitStr);
+      const reorderLevel =
+        reorderRaw === '' || reorderRaw === null || reorderRaw === undefined
+          ? 0
+          : Number(reorderRaw);
+      const openingQty =
+        qtyRaw === '' || qtyRaw === null || qtyRaw === undefined ? 0 : Number(qtyRaw);
+      const batchNumber = String(batchNoRaw ?? '').trim() || undefined;
+      const supplierName = String(supplierRaw ?? '').trim() || undefined;
+      const invoiceNumber = String(invoiceNoRaw ?? '').trim() || undefined;
+      const invoiceDate = String(invoiceDateRaw ?? '').trim() || undefined;
+      const note = String(noteRaw ?? '').trim() || undefined;
+
+      const base = {
+        rowNumber,
+        itemCode,
+        productName,
+        rawProductType,
+        productType,
+        rawUnit: rawUnitStr,
+        unit: normalizedUnit,
+        reorderLevel: Number.isFinite(reorderLevel) ? reorderLevel : 0,
+        openingQty: Number.isFinite(openingQty) ? openingQty : 0,
+        batchNumber,
+        supplierName,
+        invoiceNumber,
+        invoiceDate,
+        note,
+      };
+
+      if (!itemCode) {
+        return { ...base, status: 'invalid', reason: 'Missing Item Code' };
+      }
+      if (!productName) {
+        return { ...base, status: 'invalid', reason: 'Missing Product Name' };
+      }
+      if (!productType) {
+        return {
+          ...base,
+          status: 'invalid',
+          reason: `Unknown Product Type "${rawProductType}" (use Raw Material or Cut Part)`,
+        };
+      }
+      if (!normalizedUnit) {
+        return {
+          ...base,
+          status: 'invalid',
+          reason: `Unsupported unit "${rawUnitStr}" (allowed: ${MATERIAL_UNITS.join(', ')})`,
+        };
+      }
+      if (!Number.isFinite(reorderLevel) || reorderLevel < 0) {
+        return { ...base, status: 'invalid', reason: 'Reorder Level must be >= 0' };
+      }
+      if (!Number.isFinite(openingQty) || openingQty < 0) {
+        return { ...base, status: 'invalid', reason: 'Opening Qty must be >= 0' };
+      }
+      if (seenInFile.has(itemCode)) {
+        return { ...base, status: 'duplicate', reason: 'Duplicate Item Code in file' };
+      }
+      seenInFile.add(itemCode);
+
+      if (materialMap.has(itemCode)) {
+        return {
+          ...base,
+          status: 'exists',
+          reason: 'Already exists in Raw Materials (will skip)',
+        };
+      }
+      if (partMap.has(itemCode)) {
+        return {
+          ...base,
+          status: 'exists',
+          reason: 'Already exists in Parts Master (will skip)',
+        };
+      }
+
+      return { ...base, status: 'ready' };
+    });
+  }, [rawJsonRows, uploadMode, defaultNewProductType, materialMap, partMap]);
 
   const handleFileChange = async (file: File | undefined) => {
     if (!file) return;
     setParseError(null);
     setSubmitResult(null);
+    setNewProductResult(null);
     setFileName(file.name);
 
     try {
@@ -297,25 +589,71 @@ export const BulkStockUpdatePage: React.FC = () => {
   };
 
   const downloadTemplate = (format: 'csv' | 'xlsx') => {
-    const templateRows: (string | number)[][] = [['Item Code', 'Quantity']];
+    let templateRows: (string | number)[][] = [];
+    let sheetName = 'Bulk Stock Update';
+    let baseFileName = 'bulk-stock-update-template';
 
-    const sampleMaterials = materials.slice(0, 2);
-    const sampleParts = parts.slice(0, 2);
-
-    if (sampleMaterials.length > 0 || sampleParts.length > 0) {
-      for (const m of sampleMaterials) {
-        templateRows.push([m.code, 25]);
-      }
-      for (const p of sampleParts) {
-        templateRows.push([p.code, 50]);
-      }
+    if (uploadMode === 'new-products') {
+      sheetName = 'New Products';
+      baseFileName = 'bulk-new-products-template';
+      templateRows = [
+        [
+          'Item Code',
+          'Product Name',
+          'Product Type',
+          'Unit',
+          'Reorder Level',
+          'Opening Qty',
+          'Batch Number',
+        ],
+        [
+          'MAT-TI-3MM',
+          'Titanium Grade 5 Sheet (3mm)',
+          'Raw Material',
+          'sheets',
+          10,
+          25,
+          'TI-LOT-001',
+        ],
+        [
+          'PART-CLAV-L12',
+          'Clavicle Superior Lateral Plate Left 1-12 Hole',
+          'Cut Part',
+          'qty',
+          20,
+          50,
+          '',
+        ],
+        [
+          'PART-RAD-D06',
+          'Distal Radius Volar Locking Plate 6 Hole',
+          'Cut Part',
+          'qty',
+          15,
+          0,
+          '',
+        ],
+      ];
     } else {
-      templateRows.push(['MAT-SS304', 100], ['PRT-001', 50]);
+      templateRows = [['Item Code', 'Quantity']];
+      const sampleMaterials = materials.slice(0, 2);
+      const sampleParts = parts.slice(0, 2);
+
+      if (sampleMaterials.length > 0 || sampleParts.length > 0) {
+        for (const m of sampleMaterials) {
+          templateRows.push([m.code, 25]);
+        }
+        for (const p of sampleParts) {
+          templateRows.push([p.code, 50]);
+        }
+      } else {
+        templateRows.push(['MAT-SS304', 100], ['PRT-001', 50]);
+      }
     }
 
     const wb = XLSX.utils.book_new();
     const ws = XLSX.utils.aoa_to_sheet(templateRows);
-    XLSX.utils.book_append_sheet(wb, ws, 'Bulk Stock Update');
+    XLSX.utils.book_append_sheet(wb, ws, sheetName);
 
     if (format === 'csv') {
       const csv = XLSX.utils.sheet_to_csv(ws);
@@ -323,13 +661,13 @@ export const BulkStockUpdatePage: React.FC = () => {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'bulk-stock-update-template.csv';
+      a.download = `${baseFileName}.csv`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
     } else {
-      XLSX.writeFile(wb, 'bulk-stock-update-template.xlsx');
+      XLSX.writeFile(wb, `${baseFileName}.xlsx`);
     }
   };
 
@@ -338,38 +676,96 @@ export const BulkStockUpdatePage: React.FC = () => {
     setRawJsonRows([]);
     setParseError(null);
     setSubmitResult(null);
+    setNewProductResult(null);
   };
 
-  const readyRows = parsedRows.filter((r) => r.status === 'ready');
-  const notFoundRows = parsedRows.filter((r) => r.status === 'not_found');
-  const invalidRows = parsedRows.filter((r) => r.status === 'invalid');
+  const switchMode = (nextMode: UploadMode) => {
+    setUploadMode(nextMode);
+    setParseError(null);
+    setSubmitResult(null);
+    setNewProductResult(null);
+  };
 
-  const canSubmit = parsedRows.length > 0 && readyRows.length > 0 && !submitting;
+  const readyStockRows = parsedStockRows.filter((r) => r.status === 'ready');
+  const notFoundStockRows = parsedStockRows.filter((r) => r.status === 'not_found');
+  const invalidStockRows = parsedStockRows.filter((r) => r.status === 'invalid');
+
+  const readyNewRows = parsedNewProductRows.filter((r) => r.status === 'ready');
+  const existingNewRows = parsedNewProductRows.filter((r) => r.status === 'exists');
+  const duplicateNewRows = parsedNewProductRows.filter((r) => r.status === 'duplicate');
+  const invalidNewRows = parsedNewProductRows.filter((r) => r.status === 'invalid');
+
+  const canSubmit =
+    uploadMode === 'new-products'
+      ? parsedNewProductRows.length > 0 && readyNewRows.length > 0 && !submitting
+      : parsedStockRows.length > 0 && readyStockRows.length > 0 && !submitting;
 
   const handleApplyUpdate = async () => {
     if (!canSubmit) return;
     setSubmitting(true);
     setParseError(null);
     try {
-      const payloadRows = parsedRows.map((r) => ({
-        rowNumber: r.rowNumber,
-        itemCode: r.itemCode,
-        quantity: r.quantity ?? NaN,
-      }));
+      if (uploadMode === 'new-products') {
+        const payloadRows = parsedNewProductRows
+          .filter((r) => r.status === 'ready' || r.status === 'exists' || r.status === 'duplicate')
+          .map((r) => ({
+            rowNumber: r.rowNumber,
+            itemCode: r.itemCode,
+            productName: r.productName,
+            productType: r.productType ?? 'part',
+            unit: r.unit ?? r.rawUnit,
+            reorderLevel: r.reorderLevel,
+            openingQty: r.openingQty,
+            batchNumber: r.batchNumber,
+            supplierName: r.supplierName,
+            invoiceNumber: r.invoiceNumber,
+            invoiceDate: r.invoiceDate,
+            note: r.note,
+          }));
 
-      const res = await apiFetch<BulkStockUpdateResponse>('/api/stock/bulk-update', {
-        method: 'POST',
-        body: JSON.stringify({
-          rows: payloadRows,
-          movementType,
-          movementDate,
-        }),
-      });
+        const res = await apiFetch<BulkNewProductResponse>('/api/stock/bulk-new-products', {
+          method: 'POST',
+          body: JSON.stringify({
+            rows: payloadRows,
+            movementDate,
+          }),
+        });
 
-      setSubmitResult(res);
+        setNewProductResult(res);
+      } else {
+        const payloadRows = parsedStockRows.map((r) => ({
+          rowNumber: r.rowNumber,
+          itemCode: r.itemCode,
+          quantity: r.quantity ?? NaN,
+          unit: r.unit,
+          batchNumber: r.batchNumber,
+          partName: r.partName,
+          supplierName: r.supplierName,
+          invoiceNumber: r.invoiceNumber,
+          invoiceDate: r.invoiceDate,
+          note: r.note,
+        }));
+
+        const res = await apiFetch<BulkStockUpdateResponse>('/api/stock/bulk-update', {
+          method: 'POST',
+          body: JSON.stringify({
+            rows: payloadRows,
+            movementType: uploadMode,
+            movementDate,
+          }),
+        });
+
+        setSubmitResult(res);
+      }
       await loadCatalog();
     } catch (err) {
-      setParseError(err instanceof Error ? err.message : 'Bulk stock update failed');
+      setParseError(
+        err instanceof Error
+          ? err.message
+          : uploadMode === 'new-products'
+          ? 'Bulk new product creation failed'
+          : 'Bulk stock update failed'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -379,10 +775,13 @@ export const BulkStockUpdatePage: React.FC = () => {
     <div className="max-w-5xl space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">Bulk Stock Update</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+            {uploadMode === 'new-products' ? 'Bulk Create New Products' : 'Bulk Stock Update'}
+          </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Upload a CSV or Excel sheet with two columns (Item Code and Quantity) to update Raw
-            Material and Cut Part balances at once.
+            {uploadMode === 'new-products'
+              ? 'First-time catalog upload: create brand-new Raw Materials and Cut Pieces Parts together in one CSV or Excel sheet with optional opening stock (no stock adjustments).'
+              : 'Update stock receipts or adjustments for existing Raw Materials (new Stage 01 batches) and Cut Pieces Parts (Cut Parts Inventory).'}
           </p>
         </div>
 
@@ -406,33 +805,64 @@ export const BulkStockUpdatePage: React.FC = () => {
         </div>
       </div>
 
+      {/* Mode Explanation Banner */}
+      <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200 flex items-start gap-2.5 text-xs text-slate-700">
+        <Info className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+        <div className="space-y-0.5">
+          <div>
+            <span className="font-semibold text-slate-900">Receipt (+) &amp; Adjustment (±)</span>{' '}
+            are for <span className="font-medium text-slate-900">existing products</span> already in
+            Materials or Parts Master (identified by Item Code).
+          </div>
+          {userIsAdmin && (
+            <div>
+              <span className="font-semibold text-indigo-800">
+                New Products (Bulk Create)
+              </span>{' '}
+              is for adding <span className="font-medium text-slate-900">all brand-new products together for the first time</span>{' '}
+              — it creates new Raw Materials and Cut Parts in your catalog with optional Opening Stock and zero stock adjustments.
+            </div>
+          )}
+        </div>
+      </div>
+
       {/* Configuration + Drag-and-Drop Card */}
       <div className="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200">
           <div className="text-xs text-slate-600">
-            Template format:{' '}
-            <span className="font-semibold text-slate-900">Item Code</span> and{' '}
-            <span className="font-semibold text-slate-900">Quantity</span> only (no names or units).
+            {uploadMode === 'new-products' ? (
+              <>
+                Required columns:{' '}
+                <span className="font-semibold text-slate-900">Item Code</span> and{' '}
+                <span className="font-semibold text-slate-900">Product Name</span> (optional:
+                Product Type, Unit, Reorder Level, Opening Qty, Batch Number).
+              </>
+            ) : (
+              <>
+                Template format:{' '}
+                <span className="font-semibold text-slate-900">Item Code</span> and{' '}
+                <span className="font-semibold text-slate-900">Quantity</span> (optional: Unit,
+                Batch Number, Part Name, Supplier, Invoice Number, Note).
+              </>
+            )}
           </div>
           <div className="text-xs text-slate-500">
-            Ledger Note: <span className="font-medium text-slate-700">Bulk Stock Update Upload</span>
+            Raw Materials → <span className="font-medium text-slate-700">New Batches</span> · Cut
+            Parts → <span className="font-medium text-slate-700">Inventory</span>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className={uploadMode === 'new-products' ? 'lg:col-span-6' : 'lg:col-span-8'}>
             <label className="block text-xs font-medium text-slate-600 mb-1.5">
-              Stock Movement Type
+              Upload Mode
             </label>
-            <div className="flex p-1 bg-slate-100 rounded-lg">
+            <div className="flex flex-wrap sm:flex-nowrap p-1 bg-slate-100 rounded-lg gap-1">
               <button
                 type="button"
-                onClick={() => {
-                  setMovementType('receipt');
-                  setSubmitResult(null);
-                }}
-                className={`flex-1 py-2 text-xs font-medium rounded-md transition-colors ${
-                  movementType === 'receipt'
+                onClick={() => switchMode('receipt')}
+                className={`flex-1 py-2 px-2.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  uploadMode === 'receipt'
                     ? 'bg-white text-slate-900 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
@@ -441,29 +871,62 @@ export const BulkStockUpdatePage: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setMovementType('adjustment');
-                  setSubmitResult(null);
-                }}
-                className={`flex-1 py-2 text-xs font-medium rounded-md transition-colors ${
-                  movementType === 'adjustment'
+                onClick={() => switchMode('adjustment')}
+                className={`flex-1 py-2 px-2.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  uploadMode === 'adjustment'
                     ? 'bg-white text-slate-900 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 Adjustment (±)
               </button>
+              {userIsAdmin && (
+                <button
+                  type="button"
+                  onClick={() => switchMode('new-products')}
+                  className={`flex-1 py-2 px-2.5 text-xs font-semibold rounded-md transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                    uploadMode === 'new-products'
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'text-indigo-700 hover:bg-indigo-50'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  <span>New Products (Bulk Create)</span>
+                </button>
+              )}
             </div>
             <p className="text-[11px] text-slate-500 mt-1.5">
-              {movementType === 'receipt'
-                ? 'Adds incoming stock (creates Stage 01 batches for Raw Materials).'
-                : 'Records positive or negative adjustments in each item ledger.'}
+              {uploadMode === 'receipt'
+                ? 'Existing items: Raw Materials create new Stage 01 batches + stock; Cut Pieces Parts save to Cut Parts Inventory.'
+                : uploadMode === 'adjustment'
+                ? 'Existing items: records positive or negative stock corrections in each item ledger.'
+                : 'Brand-new items: creates Raw Materials & Cut Parts together for the first time with optional Opening Stock (no adjustments).'}
             </p>
           </div>
 
-          <div>
+          {uploadMode === 'new-products' && (
+            <div className="lg:col-span-3">
+              <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                Default Type (if blank in file)
+              </label>
+              <select
+                value={defaultNewProductType}
+                onChange={(e) =>
+                  setDefaultNewProductType(
+                    e.target.value === 'material' ? 'material' : 'part'
+                  )
+                }
+                className="w-full px-3.5 py-2.5 text-sm font-normal bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
+              >
+                <option value="part">Cut Part (Inventory)</option>
+                <option value="material">Raw Material (New Batch)</option>
+              </select>
+            </div>
+          )}
+
+          <div className={uploadMode === 'new-products' ? 'lg:col-span-3' : 'lg:col-span-4'}>
             <label className="block text-xs font-medium text-slate-600 mb-1.5">
-              Movement Date
+              {uploadMode === 'new-products' ? 'Opening Stock Date' : 'Movement Date'}
             </label>
             <input
               type="date"
@@ -513,6 +976,8 @@ export const BulkStockUpdatePage: React.FC = () => {
           <div className="text-xs text-slate-500 mt-1">
             {fileName
               ? 'Drop a new file or click anywhere here to replace it'
+              : uploadMode === 'new-products'
+              ? 'or click to browse (.csv, .xlsx, .xls) — columns: Item Code, Product Name, Product Type, Unit, Opening Qty'
               : 'or click to browse (.csv, .xlsx, .xls) — columns: Item Code, Quantity'}
           </div>
         </label>
@@ -525,7 +990,137 @@ export const BulkStockUpdatePage: React.FC = () => {
         )}
       </div>
 
-      {/* Post-Upload Execution Summary */}
+      {/* Post-Upload Execution Summary: New Products */}
+      {newProductResult && (
+        <div className="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Bulk New Product Creation Completed ({newProductResult.createdCount} product
+                  {newProductResult.createdCount === 1 ? '' : 's'} created)
+                </h3>
+                <p className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
+                  New Raw Materials: {newProductResult.materialCreatedCount} (
+                  {newProductResult.createdBatchesCount} Stage 01 batch
+                  {newProductResult.createdBatchesCount === 1 ? '' : 'es'}) · New Cut Parts:{' '}
+                  {newProductResult.partCreatedCount} ({newProductResult.cutPartsInventoryCount}{' '}
+                  with Opening Stock)
+                  {newProductResult.reorderAlertCount > 0
+                    ? ` · ${newProductResult.reorderAlertCount} reorder alert(s)`
+                    : ''}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {onNavigate && newProductResult.createdBatchesCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('batches')}
+                  className="px-3.5 py-2 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100"
+                >
+                  View Batches
+                </button>
+              )}
+              {onNavigate && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('dashboard')}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+                >
+                  View Inventory
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={resetUpload}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 inline-flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Upload Another File</span>
+              </button>
+            </div>
+          </div>
+
+          {newProductResult.skippedRows.length > 0 && (
+            <div className="p-4 bg-amber-50 border border-amber-300 rounded-xl space-y-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-amber-900">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  Skipped Rows ({newProductResult.skippedRows.length} row
+                  {newProductResult.skippedRows.length === 1 ? '' : 's'})
+                </span>
+              </div>
+              <ul className="text-[11px] text-amber-800 space-y-0.5 list-disc pl-4">
+                {newProductResult.skippedRows.map((s) => (
+                  <li key={`${s.rowNumber}-${s.itemCode}`}>
+                    Row {s.rowNumber} (<span className="font-mono font-semibold">{s.itemCode}</span>):{' '}
+                    {s.reason}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {newProductResult.createdItems.length > 0 && (
+            <div className="border border-slate-200 rounded-xl overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                  <tr>
+                    <th className="px-3.5 py-2.5">Item Code</th>
+                    <th className="px-3.5 py-2.5">Product Name</th>
+                    <th className="px-3.5 py-2.5">Type</th>
+                    <th className="px-3.5 py-2.5 text-right">Opening Qty</th>
+                    <th className="px-3.5 py-2.5">Destination / Batch</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {newProductResult.createdItems.map((item, i) => (
+                    <tr key={`${item.itemCode}-${i}`} className="hover:bg-slate-50">
+                      <td className="px-3.5 py-2.5 font-mono font-semibold text-slate-900">
+                        {item.itemCode}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-slate-800">{item.productName}</td>
+                      <td className="px-3.5 py-2.5">
+                        {item.entityType === 'material' ? (
+                          <span className="font-medium text-indigo-700">Raw Material</span>
+                        ) : (
+                          <span className="font-medium text-violet-700">Cut Part</span>
+                        )}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono tabular-nums font-semibold text-slate-900">
+                        {formatWithUnit(item.openingQty, item.unit)}
+                      </td>
+                      <td className="px-3.5 py-2.5">
+                        {item.batchId ? (
+                          onOpenBatch ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenBatch(item.batchId!)}
+                              className="font-mono font-semibold text-indigo-700 underline underline-offset-2 hover:text-indigo-900"
+                            >
+                              {item.batchNumber || item.batchId}
+                            </button>
+                          ) : (
+                            <span className="font-mono font-semibold text-indigo-700">
+                              {item.batchNumber || item.batchId}
+                            </span>
+                          )
+                        ) : (
+                          <span className="font-medium text-emerald-700">{item.destination}</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Post-Upload Execution Summary: Stock Update */}
       {submitResult && (
         <div className="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -537,22 +1132,46 @@ export const BulkStockUpdatePage: React.FC = () => {
                   {submitResult.updatedCount === 1 ? '' : 's'} updated)
                 </h3>
                 <p className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
-                  Raw Materials: {submitResult.materialUpdatedCount} · Cut Parts:{' '}
-                  {submitResult.partUpdatedCount} · Note: &ldquo;Bulk Stock Update Upload&rdquo;
+                  Raw Material Batches Created:{' '}
+                  {submitResult.createdBatchesCount ??
+                    submitResult.updatedItems.filter((i) => Boolean(i.batchId)).length}{' '}
+                  · Cut Parts Saved to Inventory: {submitResult.partUpdatedCount}
                   {submitResult.reorderAlertCount > 0
                     ? ` · ${submitResult.reorderAlertCount} reorder alert(s) triggered`
                     : ''}
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={resetUpload}
-              className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 inline-flex items-center gap-1.5"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Upload Another File</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {onNavigate &&
+                (submitResult.createdBatchesCount ??
+                  submitResult.updatedItems.filter((i) => Boolean(i.batchId)).length) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('batches')}
+                    className="px-3.5 py-2 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100"
+                  >
+                    View Batches
+                  </button>
+                )}
+              {onNavigate && submitResult.partUpdatedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('dashboard')}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+                >
+                  View Inventory
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={resetUpload}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 inline-flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Upload Another File</span>
+              </button>
+            </div>
           </div>
 
           {submitResult.skippedRows.length > 0 && (
@@ -588,7 +1207,8 @@ export const BulkStockUpdatePage: React.FC = () => {
                   <tr>
                     <th className="px-3.5 py-2.5">Item Code</th>
                     <th className="px-3.5 py-2.5">Item Name</th>
-                    <th className="px-3.5 py-2.5">Ledger</th>
+                    <th className="px-3.5 py-2.5">Type</th>
+                    <th className="px-3.5 py-2.5">Saved To / Batch ID</th>
                     <th className="px-3.5 py-2.5 text-right">Movement Qty</th>
                     <th className="px-3.5 py-2.5 text-right">New Balance</th>
                   </tr>
@@ -602,13 +1222,32 @@ export const BulkStockUpdatePage: React.FC = () => {
                       <td className="px-3.5 py-2.5 text-slate-800">{item.productName}</td>
                       <td className="px-3.5 py-2.5">
                         {item.entityType === 'material' ? (
-                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                            Raw Material
+                          <span className="font-medium text-indigo-700">Raw Material</span>
+                        ) : (
+                          <span className="font-medium text-violet-700">Cut Part</span>
+                        )}
+                      </td>
+                      <td className="px-3.5 py-2.5">
+                        {item.batchId ? (
+                          onOpenBatch ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenBatch(item.batchId!)}
+                              className="font-mono font-semibold text-indigo-700 underline underline-offset-2 hover:text-indigo-900"
+                            >
+                              {item.batchNumber || item.batchId}
+                            </button>
+                          ) : (
+                            <span className="font-mono font-semibold text-indigo-700">
+                              {item.batchNumber || item.batchId}
+                            </span>
+                          )
+                        ) : item.entityType === 'part' ? (
+                          <span className="font-medium text-emerald-700">
+                            Cut Parts Inventory
                           </span>
                         ) : (
-                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-violet-50 text-violet-700 border border-violet-200">
-                            Cut Part
-                          </span>
+                          <span className="text-slate-500">Stock Ledger</span>
                         )}
                       </td>
                       <td className="px-3.5 py-2.5 text-right font-mono tabular-nums font-semibold text-slate-900">
@@ -626,25 +1265,156 @@ export const BulkStockUpdatePage: React.FC = () => {
         </div>
       )}
 
-      {/* Live Preview & Submit Card */}
-      {parsedRows.length > 0 && !submitResult && (
+      {/* Live Preview & Submit Card: New Products Mode */}
+      {uploadMode === 'new-products' &&
+        parsedNewProductRows.length > 0 &&
+        !newProductResult && (
+          <div className="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  New Products Creation Preview
+                </h3>
+                <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums mt-1">
+                  <span className="text-emerald-700 font-semibold">
+                    {readyNewRows.length} new ready to create
+                  </span>
+                  {existingNewRows.length > 0 && (
+                    <span className="text-amber-700 font-semibold">
+                      {existingNewRows.length} already exist (will skip)
+                    </span>
+                  )}
+                  {(duplicateNewRows.length > 0 || invalidNewRows.length > 0) && (
+                    <span className="text-rose-700 font-semibold">
+                      {duplicateNewRows.length + invalidNewRows.length} invalid / duplicate (will skip)
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={resetUpload}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  disabled={!canSubmit}
+                  onClick={handleApplyUpdate}
+                  className="px-4 py-2 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 shadow-sm disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap transition-colors"
+                >
+                  {submitting
+                    ? 'Creating Products...'
+                    : `Create ${readyNewRows.length} New Product${
+                        readyNewRows.length === 1 ? '' : 's'
+                      }`}
+                </button>
+              </div>
+            </div>
+
+            <div className="border border-slate-200 rounded-xl overflow-x-auto max-h-96">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                  <tr>
+                    <th className="px-3.5 py-2.5">#</th>
+                    <th className="px-3.5 py-2.5">Item Code</th>
+                    <th className="px-3.5 py-2.5">Product Name</th>
+                    <th className="px-3.5 py-2.5">Product Type</th>
+                    <th className="px-3.5 py-2.5">Unit</th>
+                    <th className="px-3.5 py-2.5 text-right">Reorder</th>
+                    <th className="px-3.5 py-2.5 text-right">Opening Qty</th>
+                    <th className="px-3.5 py-2.5">Destination / Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {parsedNewProductRows.map((row) => (
+                    <tr
+                      key={row.rowNumber}
+                      className={
+                        row.status === 'invalid' || row.status === 'duplicate'
+                          ? 'bg-rose-50/60'
+                          : row.status === 'exists'
+                          ? 'bg-amber-50/50'
+                          : 'hover:bg-slate-50'
+                      }
+                    >
+                      <td className="px-3.5 py-2.5 font-mono tabular-nums text-slate-500">
+                        {row.rowNumber}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-mono font-semibold text-slate-900">
+                        {row.itemCode || '—'}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-slate-800">{row.productName || '—'}</td>
+                      <td className="px-3.5 py-2.5">
+                        {row.productType === 'material' ? (
+                          <span className="font-medium text-indigo-700">Raw Material</span>
+                        ) : row.productType === 'part' ? (
+                          <span className="font-medium text-violet-700">Cut Part</span>
+                        ) : (
+                          <span className="text-rose-700 font-medium">
+                            {row.rawProductType || 'Invalid'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-mono text-slate-600">
+                        {row.unit || row.rawUnit || '—'}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono tabular-nums text-slate-700">
+                        {formatNumber(row.reorderLevel)}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono tabular-nums font-semibold text-slate-900">
+                        {formatNumber(row.openingQty)}
+                      </td>
+                      <td className="px-3.5 py-2.5">
+                        {row.status === 'ready' ? (
+                          <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {row.productType === 'material'
+                                ? row.openingQty > 0
+                                  ? 'New Material + Stage 01 Batch'
+                                  : 'New Material (Qty 0)'
+                                : row.openingQty > 0
+                                ? 'New Cut Part + Inventory'
+                                : 'New Cut Part (Qty 0)'}
+                            </span>
+                          </span>
+                        ) : row.status === 'exists' ? (
+                          <span className="text-amber-700 font-medium">{row.reason}</span>
+                        ) : (
+                          <span className="text-rose-700 font-medium">{row.reason}</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+      {/* Live Preview & Submit Card: Stock Update Mode */}
+      {uploadMode !== 'new-products' && parsedStockRows.length > 0 && !submitResult && (
         <div className="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">Upload Preview</h3>
               <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums mt-1">
                 <span className="text-emerald-700 font-semibold">
-                  {readyRows.length} matched &amp; ready
+                  {readyStockRows.length} matched &amp; ready
                 </span>
-                {notFoundRows.length > 0 && (
+                {notFoundStockRows.length > 0 && (
                   <span className="text-amber-700 font-semibold">
-                    {notFoundRows.length} unknown code{notFoundRows.length === 1 ? '' : 's'} (will
+                    {notFoundStockRows.length} unknown code{notFoundStockRows.length === 1 ? '' : 's'} (will
                     skip)
                   </span>
                 )}
-                {invalidRows.length > 0 && (
+                {invalidStockRows.length > 0 && (
                   <span className="text-rose-700 font-semibold">
-                    {invalidRows.length} invalid (will skip)
+                    {invalidStockRows.length} invalid (will skip)
                   </span>
                 )}
               </div>
@@ -666,30 +1436,33 @@ export const BulkStockUpdatePage: React.FC = () => {
               >
                 {submitting
                   ? 'Updating Stock...'
-                  : `Apply Stock Update (${readyRows.length} Item${
-                      readyRows.length === 1 ? '' : 's'
+                  : `Apply Stock Update (${readyStockRows.length} Item${
+                      readyStockRows.length === 1 ? '' : 's'
                     })`}
               </button>
             </div>
           </div>
 
-          {(notFoundRows.length > 0 || invalidRows.length > 0) && (
+          {(notFoundStockRows.length > 0 || invalidStockRows.length > 0) && (
             <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-2 text-xs text-amber-900">
               <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
               <div className="space-y-1">
-                {notFoundRows.length > 0 && (
+                {notFoundStockRows.length > 0 && (
                   <div>
                     <span className="font-semibold">Failed / Unknown Item Code(s):</span>{' '}
                     <span className="font-mono font-semibold">
-                      {notFoundRows.map((r) => r.itemCode).join(', ')}
+                      {notFoundStockRows.map((r) => r.itemCode).join(', ')}
                     </span>
-                    . These do not exist in Materials or Parts Master and will be skipped.
+                    . These do not exist in Materials or Parts Master and will be skipped
+                    {userIsAdmin
+                      ? ' — switch to "New Products (Bulk Create)" above if you want to create them.'
+                      : '.'}
                   </div>
                 )}
-                {invalidRows.length > 0 && (
+                {invalidStockRows.length > 0 && (
                   <div>
                     <span className="font-semibold">Invalid row(s) that will be skipped:</span>{' '}
-                    {invalidRows
+                    {invalidStockRows
                       .map((r) => `Row ${r.rowNumber} (${r.itemCode || 'blank'}: ${r.reason})`)
                       .join('; ')}
                   </div>
@@ -705,14 +1478,14 @@ export const BulkStockUpdatePage: React.FC = () => {
                   <th className="px-3.5 py-2.5">#</th>
                   <th className="px-3.5 py-2.5">Item Code</th>
                   <th className="px-3.5 py-2.5">Matched Item</th>
-                  <th className="px-3.5 py-2.5">Ledger Target</th>
+                  <th className="px-3.5 py-2.5">Type &amp; Destination</th>
                   <th className="px-3.5 py-2.5 text-right">Quantity</th>
                   <th className="px-3.5 py-2.5">Unit</th>
                   <th className="px-3.5 py-2.5">Status</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {parsedRows.map((row) => (
+                {parsedStockRows.map((row) => (
                   <tr
                     key={row.rowNumber}
                     className={
@@ -732,12 +1505,14 @@ export const BulkStockUpdatePage: React.FC = () => {
                     <td className="px-3.5 py-2.5 text-slate-800">{row.matchedName || '—'}</td>
                     <td className="px-3.5 py-2.5">
                       {row.matchedType === 'material' ? (
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                          Raw Material
+                        <span className="text-indigo-700 font-medium">
+                          {uploadMode === 'receipt'
+                            ? 'Raw Material → New Stage 01 Batch'
+                            : 'Raw Material → Stock Ledger'}
                         </span>
                       ) : row.matchedType === 'part' ? (
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-violet-50 text-violet-700 border border-violet-200">
-                          Cut Part
+                        <span className="text-emerald-700 font-medium">
+                          Cut Part → Cut Parts Inventory
                         </span>
                       ) : (
                         <span className="text-amber-700 font-medium">Not Found</span>
@@ -747,7 +1522,7 @@ export const BulkStockUpdatePage: React.FC = () => {
                       {row.quantity !== null ? formatNumber(row.quantity) : row.rawQuantity || '—'}
                     </td>
                     <td className="px-3.5 py-2.5 font-mono text-slate-600">
-                      {row.matchedDefaultUnit || '—'}
+                      {row.unit || row.matchedDefaultUnit || '—'}
                     </td>
                     <td className="px-3.5 py-2.5">
                       {row.status === 'ready' ? (

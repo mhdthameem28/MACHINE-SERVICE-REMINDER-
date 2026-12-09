@@ -41,6 +41,7 @@ export const stages = pgTable('stages', {
 
 export const batches = pgTable('batches', {
   id: text('id').primaryKey(),
+  batchNumber: text('batch_number'),
   materialId: integer('material_id')
     .references(() => materials.id)
     .notNull(),
@@ -68,6 +69,7 @@ export const batchStageHistory = pgTable('batch_stage_history', {
   batchId: text('batch_id')
     .references(() => batches.id)
     .notNull(),
+  batchNumber: text('batch_number'),
   stageId: integer('stage_id')
     .references(() => stages.id)
     .notNull(),
