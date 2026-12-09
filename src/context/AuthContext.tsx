@@ -262,20 +262,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, []);
 
-  const loginWithEmail = useCallback(async (email: string, password: string): Promise<AppUser> => {
+  const loginWithEmail = useCallback(async (identifier: string, password: string): Promise<AppUser> => {
     setAuthError(null);
     const res = await fetchWithTimeout(
       '/api/auth/login',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({ identifier, email: identifier, password }),
       },
       10000
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || 'Invalid email or password.');
+      throw new Error(data.error || 'Invalid User ID / Email or password.');
     }
     tokenRef.current = data.token;
     authModeRef.current = 'session';

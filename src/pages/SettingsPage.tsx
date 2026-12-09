@@ -106,6 +106,7 @@ export const SettingsPage: React.FC = () => {
   const [userRole, setUserRole] = useState<UserRole>('operator');
   const [userPassword, setUserPassword] = useState('');
   const [editingUserId, setEditingUserId] = useState<number | null>(null);
+  const [editUserLoginId, setEditUserLoginId] = useState('');
   const [editUserRole, setEditUserRole] = useState<UserRole>('operator');
   const [editUserPassword, setEditUserPassword] = useState('');
 
@@ -238,6 +239,7 @@ export const SettingsPage: React.FC = () => {
         method: 'POST',
         body: JSON.stringify({
           name: userName.trim(),
+          loginId: userEmail.trim(),
           email: userEmail.trim(),
           role: userRole,
           password: userPassword || undefined,
@@ -259,11 +261,13 @@ export const SettingsPage: React.FC = () => {
       await apiFetch(`/api/settings/users/${id}`, {
         method: 'PATCH',
         body: JSON.stringify({
+          loginId: editUserLoginId.trim(),
           role: editUserRole,
           password: editUserPassword || undefined,
         }),
       });
       setEditingUserId(null);
+      setEditUserLoginId('');
       setEditUserPassword('');
       showNotice('User updated.');
       await loadTab('users');
@@ -586,14 +590,15 @@ export const SettingsPage: React.FC = () => {
         />
       )}
 
-      {/* TAB 3: USERS & EMAIL WHITELIST */}
+      {/* TAB 3: USERS & ACCESS CONTROL */}
       {tab === 'users' && (
         <div className="space-y-5">
           <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl px-4 py-3 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <span className="font-semibold text-slate-900">Google OAuth &amp; Login Whitelist:</span>{' '}
-              Only active email addresses listed below are permitted to sign in. Unauthorized emails are blocked with{' '}
-              <span className="font-medium text-red-700">Access Denied: Unauthorized Email</span>.
+              <span className="font-semibold text-slate-900">User ID &amp; Admin Email Login:</span>{' '}
+              Operators, Store Keepers, and Viewers can be created with a simple{' '}
+              <span className="font-semibold text-slate-900">User ID / Username &amp; Password</span> (no email needed) and can also sign in using their numeric <span className="font-semibold text-slate-900">#ID</span>.{' '}
+              Administrator accounts require an <span className="font-semibold text-slate-900">Email ID</span> (Email/Password or Google Sign-In).
             </div>
           </div>
 
@@ -607,20 +612,7 @@ export const SettingsPage: React.FC = () => {
                 type="text"
                 value={userName}
                 onChange={(e) => setUserName(e.target.value)}
-                placeholder="Jane Doe"
-                required
-                className="w-full px-3.5 py-2 text-xs font-normal bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                Authorized Email
-              </label>
-              <input
-                type="email"
-                value={userEmail}
-                onChange={(e) => setUserEmail(e.target.value)}
-                placeholder="operator@gmail.com"
+                placeholder="Rajesh Kumar"
                 required
                 className="w-full px-3.5 py-2 text-xs font-normal bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
               />
@@ -641,14 +633,36 @@ export const SettingsPage: React.FC = () => {
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                Password (optional for Google SSO)
+                {userRole === 'admin' ? 'Admin Email Address' : 'User ID / Username'}
+              </label>
+              <input
+                type={userRole === 'admin' ? 'email' : 'text'}
+                value={userEmail}
+                onChange={(e) => setUserEmail(e.target.value)}
+                placeholder={userRole === 'admin' ? 'admin@company.com' : 'e.g. op101 or rajesh'}
+                required
+                className="w-full px-3.5 py-2 text-xs font-normal bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1.5">
+                {userRole === 'admin'
+                  ? 'Password (optional for Google SSO)'
+                  : userEmail.includes('@')
+                  ? 'Password (optional if Email)'
+                  : 'Password (min. 6 chars)'}
               </label>
               <input
                 type="password"
                 value={userPassword}
                 onChange={(e) => setUserPassword(e.target.value)}
-                placeholder="Leave blank for Google SSO"
-                minLength={userPassword ? 8 : undefined}
+                placeholder={
+                  userRole === 'admin' ? 'Leave blank for Google SSO' : 'Enter staff password'
+                }
+                required={userRole !== 'admin' && !userEmail.includes('@')}
+                minLength={
+                  userPassword ? (userRole === 'admin' ? 8 : 6) : undefined
+                }
                 className="w-full px-3.5 py-2 text-xs font-normal bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
               />
             </div>
@@ -657,7 +671,7 @@ export const SettingsPage: React.FC = () => {
               className="px-4 py-2 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 shadow-sm whitespace-nowrap inline-flex items-center justify-center gap-1.5 transition-colors"
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>Whitelist User</span>
+              <span>{userRole === 'admin' ? 'Add Admin' : 'Create User'}</span>
             </button>
           </form>
 
@@ -667,16 +681,17 @@ export const SettingsPage: React.FC = () => {
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                   <th className="px-4 py-3">User ID</th>
                   <th className="px-4 py-3">Name</th>
-                  <th className="px-4 py-3">Email</th>
+                  <th className="px-4 py-3">Login ID / Email</th>
                   <th className="px-4 py-3">Login Method</th>
                   <th className="px-4 py-3">Role</th>
-                  <th className="px-4 py-3">Whitelist Status</th>
+                  <th className="px-4 py-3">Access Status</th>
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 text-sm">
                 {users.map((u) => {
                   const isFallbackAdmin = u.email.toLowerCase() === 'admin@protrack.com';
+                  const hasEmailLogin = u.email.includes('@');
                   return (
                     <tr
                       key={u.id}
@@ -686,9 +701,27 @@ export const SettingsPage: React.FC = () => {
                     >
                       <td className="px-4 py-3 text-xs tabular-nums">#{u.id}</td>
                       <td className="px-4 py-3 font-medium text-slate-900">{u.name}</td>
-                      <td className="px-4 py-3 text-xs text-slate-700">{u.email}</td>
+                      <td className="px-4 py-3 text-xs text-slate-700">
+                        {editingUserId === u.id ? (
+                          <input
+                            type={editUserRole === 'admin' ? 'email' : 'text'}
+                            value={editUserLoginId}
+                            onChange={(e) => setEditUserLoginId(e.target.value)}
+                            placeholder={
+                              editUserRole === 'admin' ? 'admin@company.com' : 'User ID / Username'
+                            }
+                            className="px-2.5 py-1.5 text-xs font-normal border border-slate-300 rounded-lg text-slate-900 w-44 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+                          />
+                        ) : (
+                          <span className={hasEmailLogin ? '' : 'font-mono font-semibold text-indigo-700'}>
+                            {u.email}
+                          </span>
+                        )}
+                      </td>
                       <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
-                        {isFallbackAdmin
+                        {!hasEmailLogin
+                          ? 'User ID & Password'
+                          : isFallbackAdmin
                           ? 'Email / Password'
                           : u.hasPassword
                           ? 'Google SSO & Password'
@@ -728,7 +761,7 @@ export const SettingsPage: React.FC = () => {
                               : 'bg-slate-200/80 text-slate-700 border border-slate-300'
                           }`}
                         >
-                          {u.active ? 'Whitelisted' : 'Blocked'}
+                          {u.active ? 'Active' : 'Blocked'}
                         </span>
                       </td>
                       <td className="px-4 py-3 text-right">
@@ -745,6 +778,7 @@ export const SettingsPage: React.FC = () => {
                               type="button"
                               onClick={() => {
                                 setEditingUserId(null);
+                                setEditUserLoginId('');
                                 setEditUserPassword('');
                               }}
                               className="px-3 py-1.5 text-xs border border-slate-300 bg-white text-slate-700 rounded-lg hover:bg-slate-50"
@@ -758,6 +792,7 @@ export const SettingsPage: React.FC = () => {
                               type="button"
                               onClick={() => {
                                 setEditingUserId(u.id);
+                                setEditUserLoginId(u.email);
                                 setEditUserRole(u.role);
                                 setEditUserPassword('');
                               }}
@@ -777,7 +812,7 @@ export const SettingsPage: React.FC = () => {
                                 <button
                                   type="button"
                                   onClick={() => handleDeleteUser(u)}
-                                  title="Remove from whitelist"
+                                  title="Remove user"
                                   className="p-1.5 border border-slate-300 bg-white rounded-lg hover:bg-red-50 text-red-600"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />

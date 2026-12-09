@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react';
-import { AlertCircle, Factory, Image as ImageIcon, Lock, Mail, ShieldCheck } from 'lucide-react';
+import { AlertCircle, Factory, Image as ImageIcon, Lock, Mail, ShieldCheck, User } from 'lucide-react';
 import { useAuth, AppUser } from '../context/AuthContext';
 import { useWallpaper } from '../context/WallpaperContext';
 
@@ -58,7 +58,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSignedIn }) => {
     clearAuthError();
 
     if (!email.trim() || !password) {
-      setError('Please enter both your email address and password.');
+      setError(
+        setupMode
+          ? 'Please enter both your admin email address and password.'
+          : 'Please enter both your User ID / Username (or Admin Email) and password.'
+      );
       return;
     }
 
@@ -160,7 +164,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSignedIn }) => {
             <p className="text-xs text-slate-500 mt-1">
               {setupMode
                 ? 'One-time setup to enable email and password sign-in for the primary administrator.'
-                : 'Use your assigned operator, store keeper, manager, or admin credentials.'}
+                : 'Staff can sign in with User ID / Username and password. Admin login uses Email or Google.'}
             </p>
           </div>
 
@@ -189,16 +193,22 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSignedIn }) => {
 
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                Email Address
+                {setupMode ? 'Admin Email Address' : 'User ID / Username (or Admin Email)'}
               </label>
               <div className="relative">
-                <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                {setupMode ? (
+                  <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                ) : (
+                  <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                )}
                 <input
-                  type="email"
+                  type={setupMode ? 'email' : 'text'}
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="name@company.com"
-                  autoComplete="email"
+                  placeholder={
+                    setupMode ? 'admin@company.com' : 'e.g. op101, rajesh, or admin@company.com'
+                  }
+                  autoComplete={setupMode ? 'email' : 'username'}
                   required
                   className="w-full pl-10 pr-3.5 py-2.5 text-sm font-normal bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
                 />

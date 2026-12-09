@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ne, sql } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
 import {
   auditLog,
@@ -228,13 +228,18 @@ app.post('/api/auth/setup-admin', async (req: Request, res: Response) => {
   }
 });
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const USERNAME_REGEX = /^[a-z0-9._-]{2,64}$/;
+
 app.post('/api/auth/login', async (req: Request, res: Response) => {
   try {
     const clientIp = extractClientIp(req);
-    const email = String(req.body?.email ?? '').trim().toLowerCase();
+    const identifier = String(req.body?.identifier ?? req.body?.email ?? '')
+      .trim()
+      .toLowerCase();
     const password = String(req.body?.password ?? '');
 
-    const rateCheck = checkLoginRateLimit(clientIp, email);
+    const rateCheck = checkLoginRateLimit(clientIp, identifier);
     if (!rateCheck.allowed) {
       res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
       return res.status(429).json({
@@ -243,23 +248,48 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       });
     }
 
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email and password are required.' });
+    if (!identifier || !password) {
+      return res.status(400).json({ error: 'User ID / Email and password are required.' });
     }
 
-    const rows = await db
+    let rows = await db
       .select()
       .from(users)
-      .where(sql`lower(${users.email}) = ${email}`)
+      .where(sql`lower(${users.email}) = ${identifier}`)
       .limit(1);
+
+    // Allow non-admin staff to also log in using their assigned numeric User ID (e.g. 2 or #2)
+    if (rows.length === 0) {
+      const numericMatch = identifier.match(/^#?(\d+)$/);
+      if (numericMatch) {
+        const numericId = Number(numericMatch[1]);
+        if (Number.isSafeInteger(numericId) && numericId > 0) {
+          rows = await db
+            .select()
+            .from(users)
+            .where(and(eq(users.id, numericId), ne(users.role, 'admin')))
+            .limit(1);
+        }
+      }
+    }
+
     const user = rows[0];
 
-    if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
-      const outcome = recordFailedLoginAttempt(clientIp, email);
+    // Admin login always requires an Email ID
+    if (user && user.role === 'admin' && !identifier.includes('@')) {
+      const outcome = recordFailedLoginAttempt(clientIp, identifier);
       if (outcome.blocked) {
         res.setHeader('Retry-After', String(outcome.retryAfterSeconds));
       }
-      return res.status(401).json({ error: 'Invalid email or password.' });
+      return res.status(401).json({ error: 'Invalid User ID / Email or password.' });
+    }
+
+    if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
+      const outcome = recordFailedLoginAttempt(clientIp, identifier);
+      if (outcome.blocked) {
+        res.setHeader('Retry-After', String(outcome.retryAfterSeconds));
+      }
+      return res.status(401).json({ error: 'Invalid User ID / Email or password.' });
     }
 
     if (!user.active) {
@@ -268,7 +298,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       });
     }
 
-    recordSuccessfulLogin(clientIp, email);
+    recordSuccessfulLogin(clientIp, identifier);
 
     const token = signSessionToken(user.id, user.email);
     res.json({
@@ -2415,25 +2445,70 @@ app.post(
   async (req: AuthRequest, res: Response) => {
     try {
       const name = String(req.body?.name ?? '').trim();
-      const email = String(req.body?.email ?? '').trim().toLowerCase();
+      const loginId = String(req.body?.loginId ?? req.body?.email ?? '')
+        .trim()
+        .toLowerCase();
       const role = String(req.body?.role ?? 'viewer') as UserRole;
       const password = req.body?.password ? String(req.body.password) : '';
 
-      if (!name || !email || !email.includes('@')) {
-        return res.status(400).json({ error: 'Valid name and email are required.' });
+      if (!name) {
+        return res.status(400).json({ error: 'Full name is required.' });
       }
       if (!ALL_ROLES.includes(role)) {
         return res.status(400).json({ error: 'Invalid user role.' });
       }
-      if (password && password.length < 8) {
-        return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+      if (!loginId) {
+        return res.status(400).json({
+          error:
+            role === 'admin'
+              ? 'Valid email address is required for Administrator accounts.'
+              : 'User ID / Username (or Email) is required.',
+        });
+      }
+
+      if (role === 'admin') {
+        if (!EMAIL_REGEX.test(loginId)) {
+          return res.status(400).json({
+            error: 'Administrator accounts require a valid email address.',
+          });
+        }
+        if (password && password.length < 8) {
+          return res.status(400).json({ error: 'Admin password must be at least 8 characters.' });
+        }
+      } else {
+        if (loginId.includes('@')) {
+          if (!EMAIL_REGEX.test(loginId)) {
+            return res.status(400).json({ error: 'Please enter a valid email address.' });
+          }
+        } else {
+          if (/^\d+$/.test(loginId)) {
+            return res.status(400).json({
+              error:
+                'User ID / Username cannot be only numbers (numeric IDs are assigned automatically). Use e.g. op101 or rajesh.',
+            });
+          }
+          if (!USERNAME_REGEX.test(loginId)) {
+            return res.status(400).json({
+              error:
+                "User ID / Username must be 2–64 characters using letters, numbers, '.', '-', or '_' with no spaces.",
+            });
+          }
+          if (!password) {
+            return res.status(400).json({
+              error: 'Password is required when creating a User ID / Username account without email.',
+            });
+          }
+        }
+        if (password && password.length < 6) {
+          return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+        }
       }
 
       const [created] = await db
         .insert(users)
         .values({
           name,
-          email,
+          email: loginId,
           role,
           passwordHash: password ? hashPassword(password) : null,
           active: true,
@@ -2452,13 +2527,13 @@ app.post(
         action: 'CREATE_USER',
         entity: 'user',
         entityId: String(created.id),
-        details: JSON.stringify({ email: created.email, role: created.role }),
+        details: JSON.stringify({ loginId: created.email, role: created.role }),
       });
 
       res.status(201).json({ user: { ...created, hasPassword: Boolean(password) } });
     } catch (err: unknown) {
       if (err && typeof err === 'object' && 'code' in err && err.code === '23505') {
-        return res.status(409).json({ error: 'A user with this email already exists.' });
+        return res.status(409).json({ error: 'A user with this User ID / Email already exists.' });
       }
       handleRouteError(res, err, 'Failed to create user');
     }
@@ -2476,6 +2551,16 @@ app.patch(
         return res.status(400).json({ error: 'Invalid user ID.' });
       }
 
+      const existingRows = await db
+        .select()
+        .from(users)
+        .where(eq(users.id, id))
+        .limit(1);
+      const currentTarget = existingRows[0];
+      if (!currentTarget) {
+        return res.status(404).json({ error: 'User not found.' });
+      }
+
       if (id === req.authUser!.id && req.body?.active === false) {
         return res.status(400).json({ error: 'You cannot deactivate your own account.' });
       }
@@ -2485,6 +2570,7 @@ app.patch(
 
       const updates: Partial<{
         name: string;
+        email: string;
         role: string;
         active: boolean;
         passwordHash: string;
@@ -2502,15 +2588,59 @@ app.patch(
         }
         updates.role = role;
       }
+      if (req.body?.loginId !== undefined || req.body?.email !== undefined) {
+        const nextLoginId = String(req.body?.loginId ?? req.body?.email ?? '')
+          .trim()
+          .toLowerCase();
+        if (!nextLoginId) {
+          return res.status(400).json({ error: 'User ID / Email cannot be empty.' });
+        }
+        updates.email = nextLoginId;
+      }
       if (req.body?.active !== undefined) {
         updates.active = Boolean(req.body.active);
       }
+
+      const effectiveRole = (updates.role ?? currentTarget.role) as UserRole;
+      const effectiveLoginId = updates.email ?? currentTarget.email.toLowerCase();
+
+      if (effectiveRole === 'admin') {
+        if (!EMAIL_REGEX.test(effectiveLoginId)) {
+          return res.status(400).json({
+            error: 'Administrator accounts require a valid email address.',
+          });
+        }
+      } else if (effectiveLoginId.includes('@')) {
+        if (!EMAIL_REGEX.test(effectiveLoginId)) {
+          return res.status(400).json({ error: 'Please enter a valid email address.' });
+        }
+      } else {
+        if (/^\d+$/.test(effectiveLoginId)) {
+          return res.status(400).json({
+            error: 'User ID / Username cannot be only numbers. Use e.g. op101 or rajesh.',
+          });
+        }
+        if (!USERNAME_REGEX.test(effectiveLoginId)) {
+          return res.status(400).json({
+            error:
+              "User ID / Username must be 2–64 characters using letters, numbers, '.', '-', or '_' with no spaces.",
+          });
+        }
+      }
+
       if (req.body?.password && String(req.body.password).length > 0) {
         const pw = String(req.body.password);
-        if (pw.length < 8) {
-          return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+        const minLen = effectiveRole === 'admin' ? 8 : 6;
+        if (pw.length < minLen) {
+          return res.status(400).json({
+            error: `Password must be at least ${minLen} characters.`,
+          });
         }
         updates.passwordHash = hashPassword(pw);
+      } else if (!effectiveLoginId.includes('@') && !currentTarget.passwordHash) {
+        return res.status(400).json({
+          error: 'Please set a password for this User ID / Username account.',
+        });
       }
 
       const [updated] = await db
@@ -2527,10 +2657,6 @@ app.patch(
           createdAt: users.createdAt,
         });
 
-      if (!updated) {
-        return res.status(404).json({ error: 'User not found.' });
-      }
-
       await db.insert(auditLog).values({
         userId: req.authUser!.id,
         action: 'UPDATE_USER',
@@ -2538,6 +2664,7 @@ app.patch(
         entityId: String(updated.id),
         details: JSON.stringify({
           name: updates.name,
+          loginId: updates.email,
           role: updates.role,
           active: updates.active,
           passwordReset: Boolean(updates.passwordHash),
@@ -2545,7 +2672,10 @@ app.patch(
       });
 
       res.json({ user: updated });
-    } catch (err) {
+    } catch (err: unknown) {
+      if (err && typeof err === 'object' && 'code' in err && err.code === '23505') {
+        return res.status(409).json({ error: 'A user with this User ID / Email already exists.' });
+      }
       handleRouteError(res, err, 'Failed to update user');
     }
   }

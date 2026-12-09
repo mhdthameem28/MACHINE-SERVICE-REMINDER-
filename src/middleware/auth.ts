@@ -64,7 +64,7 @@ export const requireAuth = async (
     // 2. Otherwise verify Firebase ID Token (Google OAuth)
     const decoded = await adminAuth.verifyIdToken(token);
     const email = (decoded.email ?? '').trim().toLowerCase();
-    if (!email) {
+    if (!email || !email.includes('@')) {
       return res.status(401).json({ error: 'Unauthorized: Verified account has no email' });
     }
 
