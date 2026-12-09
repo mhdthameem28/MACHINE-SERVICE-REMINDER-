@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -7,7 +7,7 @@ import {
   Info,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { formatWithUnit, todayInputValue } from '../lib/format';
+import { createIdempotencyKey, formatWithUnit, todayInputValue } from '../lib/format';
 import { RECEIVE_STOCK_UNITS } from '../lib/units';
 import { MaterialStockRow } from './DashboardPage';
 
@@ -51,6 +51,8 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
   const [batchNumber, setBatchNumber] = useState('');
   const [note, setNote] = useState('');
 
+  const submittingRef = useRef(false);
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(() => createIdempotencyKey());
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [receiptResult, setReceiptResult] = useState<{
@@ -110,6 +112,7 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     setError(null);
     setReceiptResult(null);
 
@@ -135,6 +138,7 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
       }
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const res = await apiFetch<{
@@ -147,6 +151,9 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
         reorderAlertTriggered: boolean;
       }>('/api/stock/receive', {
         method: 'POST',
+        headers: {
+          'Idempotency-Key': idempotencyKey,
+        },
         body: JSON.stringify({
           materialId: selectedMaterial.id,
           quantity: qtyNum,
@@ -157,6 +164,7 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
           partName: sendToLaserCutting ? partName.trim() : undefined,
           piecesQuantity: sendToLaserCutting ? piecesNum : undefined,
           note: note.trim() || undefined,
+          idempotencyKey,
         }),
       });
 
@@ -177,10 +185,12 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
       setPartName('');
       setPiecesQuantity('');
       setSendToLaserCutting(false);
+      setIdempotencyKey(createIdempotencyKey());
       await loadReferenceData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to receive stock');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -256,6 +266,7 @@ export const ReceiveStockPage: React.FC<ReceiveStockPageProps> = ({
 
       <form
         onSubmit={handleSubmit}
+        noValidate
         className="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8 space-y-5"
       >
         <div>

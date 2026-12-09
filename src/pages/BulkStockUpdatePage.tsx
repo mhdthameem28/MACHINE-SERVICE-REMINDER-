@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
   AlertCircle,
@@ -13,7 +13,12 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { canManageSettings } from '../lib/roles';
-import { formatNumber, formatWithUnit, todayInputValue } from '../lib/format';
+import {
+  createIdempotencyKey,
+  formatNumber,
+  formatWithUnit,
+  todayInputValue,
+} from '../lib/format';
 import { MATERIAL_UNITS, normalizeMaterialUnit } from '../lib/units';
 import type { MaterialStockRow, PartStockRow } from './DashboardPage';
 
@@ -169,6 +174,8 @@ export const BulkStockUpdatePage: React.FC<BulkStockUpdatePageProps> = ({
   const [rawJsonRows, setRawJsonRows] = useState<Record<string, unknown>[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
+  const submittingRef = useRef(false);
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(() => createIdempotencyKey());
   const [submitting, setSubmitting] = useState(false);
   const [submitResult, setSubmitResult] = useState<BulkStockUpdateResponse | null>(null);
   const [newProductResult, setNewProductResult] = useState<BulkNewProductResponse | null>(null);
@@ -536,6 +543,7 @@ export const BulkStockUpdatePage: React.FC<BulkStockUpdatePageProps> = ({
     setParseError(null);
     setSubmitResult(null);
     setNewProductResult(null);
+    setIdempotencyKey(createIdempotencyKey());
     setFileName(file.name);
 
     try {
@@ -677,6 +685,7 @@ export const BulkStockUpdatePage: React.FC<BulkStockUpdatePageProps> = ({
     setParseError(null);
     setSubmitResult(null);
     setNewProductResult(null);
+    setIdempotencyKey(createIdempotencyKey());
   };
 
   const switchMode = (nextMode: UploadMode) => {
@@ -684,6 +693,7 @@ export const BulkStockUpdatePage: React.FC<BulkStockUpdatePageProps> = ({
     setParseError(null);
     setSubmitResult(null);
     setNewProductResult(null);
+    setIdempotencyKey(createIdempotencyKey());
   };
 
   const readyStockRows = parsedStockRows.filter((r) => r.status === 'ready');
@@ -701,7 +711,8 @@ export const BulkStockUpdatePage: React.FC<BulkStockUpdatePageProps> = ({
       : parsedStockRows.length > 0 && readyStockRows.length > 0 && !submitting;
 
   const handleApplyUpdate = async () => {
-    if (!canSubmit) return;
+    if (!canSubmit || submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     setParseError(null);
     try {
@@ -725,9 +736,13 @@ export const BulkStockUpdatePage: React.FC<BulkStockUpdatePageProps> = ({
 
         const res = await apiFetch<BulkNewProductResponse>('/api/stock/bulk-new-products', {
           method: 'POST',
+          headers: {
+            'Idempotency-Key': idempotencyKey,
+          },
           body: JSON.stringify({
             rows: payloadRows,
             movementDate,
+            idempotencyKey,
           }),
         });
 
@@ -748,15 +763,20 @@ export const BulkStockUpdatePage: React.FC<BulkStockUpdatePageProps> = ({
 
         const res = await apiFetch<BulkStockUpdateResponse>('/api/stock/bulk-update', {
           method: 'POST',
+          headers: {
+            'Idempotency-Key': idempotencyKey,
+          },
           body: JSON.stringify({
             rows: payloadRows,
             movementType: uploadMode,
             movementDate,
+            idempotencyKey,
           }),
         });
 
         setSubmitResult(res);
       }
+      setIdempotencyKey(createIdempotencyKey());
       await loadCatalog();
     } catch (err) {
       setParseError(
@@ -767,6 +787,7 @@ export const BulkStockUpdatePage: React.FC<BulkStockUpdatePageProps> = ({
           : 'Bulk stock update failed'
       );
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };

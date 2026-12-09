@@ -7,6 +7,7 @@ import {
   serial,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
@@ -193,6 +194,28 @@ export const auditLog = pgTable('audit_log', {
   details: text('details'),
   timestamp: timestamp('timestamp', { withTimezone: true }).defaultNow().notNull(),
 });
+
+export const idempotencyKeys = pgTable(
+  'idempotency_keys',
+  {
+    id: serial('id').primaryKey(),
+    scope: text('scope').notNull(),
+    userId: integer('user_id')
+      .references(() => users.id)
+      .notNull(),
+    key: text('key').notNull(),
+    requestHash: text('request_hash').notNull(),
+    responseJson: text('response_json'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('idempotency_keys_scope_user_key_idx').on(
+      table.scope,
+      table.userId,
+      table.key
+    ),
+  ]
+);
 
 export const usersRelations = relations(users, ({ many }) => ({
   batches: many(batches),

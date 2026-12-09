@@ -119,6 +119,14 @@ function handleRouteError(res: Response, err: unknown, fallbackMessage: string) 
   return res.status(500).json({ error: fallbackMessage });
 }
 
+function extractIdempotencyKey(req: Request): string | undefined {
+  const headerKey = req.get('idempotency-key');
+  if (headerKey && headerKey.trim()) return headerKey.trim();
+  const bodyKey = req.body?.idempotencyKey;
+  if (typeof bodyKey === 'string' && bodyKey.trim()) return bodyKey.trim();
+  return undefined;
+}
+
 // ============================================================================
 // AUTH ROUTES
 // ============================================================================
@@ -698,6 +706,8 @@ app.post(
         return res.status(400).json({ error: 'Invalid receipt date.' });
       }
 
+      const idempotencyKey = extractIdempotencyKey(req);
+
       const outcome = await receiveStock({
         materialId,
         quantity,
@@ -709,6 +719,7 @@ app.post(
         piecesQuantity,
         note,
         userId: req.authUser!.id,
+        idempotencyKey,
       });
 
       res.status(201).json(outcome);
@@ -744,6 +755,8 @@ app.post(
         return res.status(400).json({ error: 'Invalid adjustment date.' });
       }
 
+      const idempotencyKey = extractIdempotencyKey(req);
+
       const outcome = await adjustStock({
         materialId,
         quantity,
@@ -751,6 +764,7 @@ app.post(
         movementDate,
         note,
         userId: req.authUser!.id,
+        idempotencyKey,
       });
 
       res.status(201).json(outcome);
@@ -802,6 +816,7 @@ app.post(
         movementType,
         movementDate,
         userId: req.authUser!.id,
+        idempotencyKey: extractIdempotencyKey(req),
       });
 
       res.status(201).json(outcome);
@@ -861,6 +876,7 @@ app.post(
         rows: normalizedRows,
         movementDate,
         userId: req.authUser!.id,
+        idempotencyKey: extractIdempotencyKey(req),
       });
 
       res.status(201).json(outcome);
@@ -1077,6 +1093,19 @@ app.post(
         ? String(req.body.machiningInchargeName)
         : undefined;
       const note = req.body?.note ? String(req.body.note) : undefined;
+      const expectedStageId =
+        req.body?.expectedStageId !== undefined &&
+        req.body?.expectedStageId !== null &&
+        req.body?.expectedStageId !== ''
+          ? Number(req.body.expectedStageId)
+          : undefined;
+      if (
+        expectedStageId !== undefined &&
+        (!Number.isInteger(expectedStageId) || expectedStageId <= 0)
+      ) {
+        return res.status(400).json({ error: 'Invalid expectedStageId.' });
+      }
+
       const outcome = await advanceBatch({
         batchId,
         batchNumber,
@@ -1093,6 +1122,8 @@ app.post(
         machiningInchargeName,
         note,
         userId: req.authUser!.id,
+        expectedStageId,
+        idempotencyKey: extractIdempotencyKey(req),
       });
       res.json(outcome);
     } catch (err) {
@@ -2930,6 +2961,21 @@ async function ensureAdditiveSchemaColumns() {
   await db.execute(
     sql`ALTER TABLE "batch_stage_history" ADD COLUMN IF NOT EXISTS "batch_number" text`
   );
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS "idempotency_keys" (
+      "id" serial PRIMARY KEY NOT NULL,
+      "scope" text NOT NULL,
+      "user_id" integer NOT NULL REFERENCES "users"("id"),
+      "key" text NOT NULL,
+      "request_hash" text NOT NULL,
+      "response_json" text,
+      "created_at" timestamp with time zone DEFAULT now() NOT NULL
+    )
+  `);
+  await db.execute(sql`
+    CREATE UNIQUE INDEX IF NOT EXISTS "idempotency_keys_scope_user_key_idx"
+    ON "idempotency_keys" ("scope", "user_id", "key")
+  `);
 }
 
 async function startServer() {

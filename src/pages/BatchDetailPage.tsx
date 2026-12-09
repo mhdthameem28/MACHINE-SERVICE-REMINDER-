@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { canAdvanceBatch } from '../lib/roles';
-import { formatDateTime, formatNumber, formatWithUnit } from '../lib/format';
+import { createIdempotencyKey, formatDateTime, formatNumber, formatWithUnit } from '../lib/format';
 
 interface ScrapEntry {
   id: number;
@@ -115,6 +115,11 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
     id: string;
     quantity: number;
   } | null>(null);
+
+  const advanceSubmittingRef = useRef(false);
+  const [advanceIdempotencyKey, setAdvanceIdempotencyKey] = useState<string>(() =>
+    createIdempotencyKey()
+  );
 
   // Advance Stage Modal state
   const [promptOpen, setPromptOpen] = useState(false);
@@ -227,6 +232,8 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
 
   const openAdvanceModal = () => {
     if (!data?.nextStage) return;
+    advanceSubmittingRef.current = false;
+    setAdvanceIdempotencyKey(createIdempotencyKey());
     setPromptError(null);
     setAdvanceBatchNumberInput(data.batch.batchNumber ?? data.batch.id);
     setPartNameInput(data.batch.partName ?? '');
@@ -246,7 +253,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
 
   const handleConfirmAdvance = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!data?.nextStage) return;
+    if (!data?.nextStage || advanceSubmittingRef.current) return;
     setPromptError(null);
 
     if (data.requiresPartAssignment) {
@@ -268,6 +275,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
         return;
       }
 
+      advanceSubmittingRef.current = true;
       setAdvancing(true);
       setError(null);
       setFeedback(null);
@@ -283,7 +291,12 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
           reorderAlertTriggered: boolean;
         }>(`/api/batches/${encodeURIComponent(batchId)}/advance`, {
           method: 'POST',
+          headers: {
+            'Idempotency-Key': advanceIdempotencyKey,
+          },
           body: JSON.stringify({
+            expectedStageId: data.batch.currentStageId,
+            idempotencyKey: advanceIdempotencyKey,
             note: note.trim() || undefined,
             batchNumber: advanceBatchNumberInput.trim() || undefined,
             partName: trimmedPart,
@@ -295,6 +308,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
         });
 
         setPromptOpen(false);
+        setAdvanceIdempotencyKey(createIdempotencyKey());
         setAdvanceBatchNumberInput('');
         setPartNameInput('');
         setIssuedInput('');
@@ -322,6 +336,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
       } catch (err) {
         setPromptError(err instanceof Error ? err.message : 'Failed to advance stage');
       } finally {
+        advanceSubmittingRef.current = false;
         setAdvancing(false);
       }
       return;
@@ -338,6 +353,18 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
       setPromptError('Quantity Rejected must be a non-negative whole number (0 or greater).');
       return;
     }
+    if (
+      data.batch.piecesQuantity !== null &&
+      processedNum > data.batch.piecesQuantity
+    ) {
+      const avail = Math.max(0, data.batch.piecesQuantity);
+      setPromptError(
+        `Insufficient available quantity. Only ${avail} ${
+          avail === 1 ? 'piece is' : 'pieces are'
+        } available.`
+      );
+      return;
+    }
     if (rejectedNum > processedNum) {
       setPromptError(
         `Quantity Rejected (${rejectedNum}) cannot exceed Quantity Processed (${processedNum}).`
@@ -352,6 +379,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
       return;
     }
 
+    advanceSubmittingRef.current = true;
     setAdvancing(true);
     setError(null);
     setFeedback(null);
@@ -366,7 +394,12 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
         reorderAlertTriggered: boolean;
       }>(`/api/batches/${encodeURIComponent(batchId)}/advance`, {
         method: 'POST',
+        headers: {
+          'Idempotency-Key': advanceIdempotencyKey,
+        },
         body: JSON.stringify({
+          expectedStageId: data.batch.currentStageId,
+          idempotencyKey: advanceIdempotencyKey,
           note: note.trim() || undefined,
           batchNumber: advanceBatchNumberInput.trim() || undefined,
           quantityProcessed: processedNum,
@@ -382,6 +415,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
       });
 
       setPromptOpen(false);
+      setAdvanceIdempotencyKey(createIdempotencyKey());
       setAdvanceBatchNumberInput('');
       setPartNameInput('');
       setBendingInchargeInput('');
@@ -405,6 +439,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
     } catch (err) {
       setPromptError(err instanceof Error ? err.message : 'Failed to advance stage');
     } finally {
+      advanceSubmittingRef.current = false;
       setAdvancing(false);
     }
   };
@@ -461,12 +496,19 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
 
   const parsedProcessed = Number(processedInput);
   const parsedRejected = Number(rejectedInput === '' ? 0 : rejectedInput);
+  const exceedsAvailablePieces =
+    !requiresPartAssignment &&
+    batch.piecesQuantity !== null &&
+    processedInput.trim() !== '' &&
+    Number.isFinite(parsedProcessed) &&
+    parsedProcessed > batch.piecesQuantity;
   const validMath =
     processedInput.trim() !== '' &&
     Number.isInteger(parsedProcessed) &&
     parsedProcessed > 0 &&
     Number.isInteger(parsedRejected) &&
-    parsedRejected >= 0;
+    parsedRejected >= 0 &&
+    !exceedsAvailablePieces;
   const computedGoodQty = validMath ? parsedProcessed - parsedRejected : null;
 
   const formatHistoryQtyIn = (h: BatchDetailData['history'][number]) => {
@@ -967,7 +1009,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleConfirmAdvance} className="p-6 space-y-4 overflow-y-auto">
+            <form onSubmit={handleConfirmAdvance} noValidate className="p-6 space-y-4 overflow-y-auto">
               {promptError && (
                 <div className="p-3 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2 text-xs text-red-800">
                   <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
@@ -1170,6 +1212,12 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
                           Raw material issued: {formatWithUnit(batch.quantity, batch.materialUnit)}
                         </div>
                       )}
+                      {exceedsAvailablePieces && (
+                        <div className="mt-1 text-[11px] font-medium text-red-700">
+                          Insufficient available quantity. Only {batch.piecesQuantity}{' '}
+                          {batch.piecesQuantity === 1 ? 'piece is' : 'pieces are'} available.
+                        </div>
+                      )}
                     </div>
 
                     <div>
@@ -1291,12 +1339,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={
-                    advancing ||
-                    (requiresPartAssignment
-                      ? !validIssued
-                      : computedGoodQty !== null && computedGoodQty < 0)
-                  }
+                  disabled={advancing}
                   className="px-4 py-2 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 shadow-sm disabled:opacity-50 inline-flex items-center gap-1.5 transition-colors"
                 >
                   <span>

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { and, asc, desc, eq, gt, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
@@ -5,6 +6,7 @@ import {
   batches,
   batchStageHistory,
   emailRecipients,
+  idempotencyKeys,
   materials,
   notifications,
   parts,
@@ -30,6 +32,92 @@ export class DomainError extends Error {
 }
 
 type DbExecutor = Pick<typeof db, 'select' | 'insert' | 'update' | 'execute'>;
+
+function hashIdempotencyPayload(payload: unknown): string {
+  const canonical = JSON.stringify(payload, (_key, val) => {
+    if (val instanceof Date) return val.toISOString();
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      return Object.keys(val)
+        .sort()
+        .reduce<Record<string, unknown>>((acc, k) => {
+          const v = (val as Record<string, unknown>)[k];
+          if (v !== undefined) acc[k] = v;
+          return acc;
+        }, {});
+    }
+    return val;
+  });
+  return crypto.createHash('sha256').update(canonical || '').digest('hex');
+}
+
+async function claimIdempotencyKey(
+  tx: DbExecutor,
+  scope: string,
+  userId: number,
+  rawKey: string | undefined,
+  requestHash: string
+): Promise<number | null> {
+  const key = rawKey?.trim();
+  if (!key) return null;
+  if (key.length > 128) {
+    throw new DomainError('Invalid idempotency key.', 400);
+  }
+
+  const inserted = await tx
+    .insert(idempotencyKeys)
+    .values({
+      scope,
+      userId,
+      key,
+      requestHash,
+      responseJson: null,
+    })
+    .onConflictDoNothing({
+      target: [idempotencyKeys.scope, idempotencyKeys.userId, idempotencyKeys.key],
+    })
+    .returning({ id: idempotencyKeys.id });
+
+  if (inserted.length > 0) {
+    return inserted[0].id;
+  }
+
+  const existing = await tx
+    .select()
+    .from(idempotencyKeys)
+    .where(
+      and(
+        eq(idempotencyKeys.scope, scope),
+        eq(idempotencyKeys.userId, userId),
+        eq(idempotencyKeys.key, key)
+      )
+    )
+    .for('update')
+    .limit(1);
+
+  if (existing.length > 0 && existing[0].requestHash !== requestHash) {
+    throw new DomainError(
+      'Duplicate submission key reused with different request parameters.',
+      409
+    );
+  }
+
+  throw new DomainError(
+    'Duplicate submission prevented. This transaction has already been recorded.',
+    409
+  );
+}
+
+async function finalizeIdempotencyKey(
+  tx: DbExecutor,
+  recordId: number | null,
+  summary: unknown
+) {
+  if (!recordId) return;
+  await tx
+    .update(idempotencyKeys)
+    .set({ responseJson: JSON.stringify(summary) })
+    .where(eq(idempotencyKeys.id, recordId));
+}
 
 export async function getKnownPartNames(): Promise<string[]> {
   const [batchPartRows, masterPartRows] = await Promise.all([
@@ -223,6 +311,8 @@ async function evaluateReorderAlert(
 }
 
 async function generateNextBatchId(tx: DbExecutor, refDate: Date): Promise<string> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('generate_batch_id'))`);
+
   const y = refDate.getUTCFullYear();
   const m = String(refDate.getUTCMonth() + 1).padStart(2, '0');
   const d = String(refDate.getUTCDate()).padStart(2, '0');
@@ -257,6 +347,7 @@ export async function receiveStock(params: {
   piecesQuantity?: number;
   note?: string;
   userId: number;
+  idempotencyKey?: string;
 }) {
   if (!Number.isFinite(params.quantity) || params.quantity <= 0) {
     throw new DomainError('Quantity must be a positive number.');
@@ -271,6 +362,11 @@ export async function receiveStock(params: {
       );
     }
     requestedUnit = normalized;
+  }
+
+  const trimmedBatchNumber = params.batchNumber?.trim() || '';
+  if (trimmedBatchNumber.length > 100) {
+    throw new DomainError('Batch number must be 100 characters or fewer.');
   }
 
   const trimmedPartName = params.partName?.trim() || '';
@@ -290,16 +386,92 @@ export async function receiveStock(params: {
     }
   }
 
+  const normalizedNote = params.note?.trim() || null;
+
   try {
     const result = await db.transaction(async (tx) => {
+      const idempotencyRecordId = await claimIdempotencyKey(
+        tx,
+        'stock_receive',
+        params.userId,
+        params.idempotencyKey,
+        hashIdempotencyPayload({
+          materialId: params.materialId,
+          quantity: params.quantity,
+          unit: requestedUnit ?? null,
+          batchNumber: trimmedBatchNumber || null,
+          movementDate: params.movementDate.toISOString(),
+          sendToLaserCutting: params.sendToLaserCutting,
+          partName: params.sendToLaserCutting ? trimmedPartName : null,
+          piecesQuantity: params.sendToLaserCutting ? piecesQty : null,
+          note: normalizedNote,
+        })
+      );
+
+      // Lock material row to serialize stock & opening checks and reorder evaluation
       const matRows = await tx
         .select()
         .from(materials)
         .where(eq(materials.id, params.materialId))
+        .for('update')
         .limit(1);
       const material = matRows[0];
       if (!material || !material.active) {
         throw new DomainError('Selected material is inactive or does not exist.', 404);
+      }
+
+      // Duplicate custom batch number protection on new receipts
+      if (trimmedBatchNumber) {
+        const lowerBatchNo = trimmedBatchNumber.toLowerCase();
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${`batchno:${lowerBatchNo}`}))`
+        );
+        const dupBatch = await tx
+          .select({ id: batches.id })
+          .from(batches)
+          .where(
+            sql`${batches.batchNumber} IS NOT NULL AND lower(trim(${batches.batchNumber})) = ${lowerBatchNo}`
+          )
+          .limit(1);
+        if (dupBatch.length > 0) {
+          throw new DomainError(
+            `Duplicate batch number "${trimmedBatchNumber}". A batch with this number (${dupBatch[0].id}) already exists.`,
+            409
+          );
+        }
+      } else if (!params.idempotencyKey?.trim()) {
+        // Fallback protection against rapid accidental double-POSTs without Idempotency-Key or custom Batch Number
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${`receive_dup:${params.userId}:${material.id}`}))`
+        );
+        const recentCutoff = new Date(Date.now() - 3000);
+        const targetUnit = requestedUnit ?? material.unit;
+        const recentDuplicates = await tx
+          .select({ id: batches.id })
+          .from(stockMovements)
+          .innerJoin(batches, eq(stockMovements.batchId, batches.id))
+          .where(
+            and(
+              eq(stockMovements.materialId, material.id),
+              eq(stockMovements.type, 'receipt'),
+              eq(stockMovements.userId, params.userId),
+              eq(stockMovements.quantity, params.quantity),
+              sql`COALESCE(${stockMovements.unit}, ${material.unit}) = ${targetUnit}`,
+              eq(stockMovements.movementDate, params.movementDate),
+              sql`${stockMovements.createdAt} >= ${recentCutoff}`,
+              sql`${batches.partName} IS NOT DISTINCT FROM ${params.sendToLaserCutting ? trimmedPartName : null}`,
+              sql`${batches.piecesQuantity} IS NOT DISTINCT FROM ${params.sendToLaserCutting ? piecesQty : null}`,
+              sql`${stockMovements.note} IS NOT DISTINCT FROM ${normalizedNote}`
+            )
+          )
+          .limit(1);
+
+        if (recentDuplicates.length > 0) {
+          throw new DomainError(
+            `Duplicate stock receipt prevented. An identical receipt (${recentDuplicates[0].id}) was just recorded.`,
+            409
+          );
+        }
       }
 
       const activeStages = await tx
@@ -329,7 +501,7 @@ export async function receiveStock(params: {
 
       const now = new Date();
       const batchId = await generateNextBatchId(tx, now);
-      const effectiveBatchNumber = params.batchNumber?.trim() || batchId;
+      const effectiveBatchNumber = trimmedBatchNumber || batchId;
       const targetStage = params.sendToLaserCutting ? stage2 : stage1;
       const effectiveUnit = requestedUnit ?? material.unit;
 
@@ -460,6 +632,11 @@ export async function receiveStock(params: {
 
       const reorderOutcome = await evaluateReorderAlert(tx, material.id, params.userId);
 
+      await finalizeIdempotencyKey(tx, idempotencyRecordId, {
+        batchId: createdBatch.id,
+        currentStock: reorderOutcome.currentStock,
+      });
+
       return {
         batch: createdBatch,
         material,
@@ -508,6 +685,7 @@ export async function adjustStock(params: {
   movementDate: Date;
   note?: string;
   userId: number;
+  idempotencyKey?: string;
 }) {
   if (!Number.isFinite(params.quantity) || params.quantity === 0) {
     throw new DomainError('Adjustment quantity must be a non-zero number.');
@@ -518,10 +696,25 @@ export async function adjustStock(params: {
 
   try {
     const result = await db.transaction(async (tx) => {
+      const idempotencyRecordId = await claimIdempotencyKey(
+        tx,
+        'stock_adjust',
+        params.userId,
+        params.idempotencyKey,
+        hashIdempotencyPayload({
+          materialId: params.materialId,
+          quantity: params.quantity,
+          reason: params.reason.trim(),
+          movementDate: params.movementDate.toISOString(),
+          note: params.note?.trim() || null,
+        })
+      );
+
       const matRows = await tx
         .select()
         .from(materials)
         .where(eq(materials.id, params.materialId))
+        .for('update')
         .limit(1);
       const material = matRows[0];
       if (!material || !material.active) {
@@ -570,6 +763,11 @@ export async function adjustStock(params: {
       });
 
       const reorderOutcome = await evaluateReorderAlert(tx, material.id, params.userId);
+
+      await finalizeIdempotencyKey(tx, idempotencyRecordId, {
+        movementId: movement.id,
+        currentStock: reorderOutcome.currentStock,
+      });
 
       return {
         movement,
@@ -625,23 +823,63 @@ export async function advanceBatch(params: {
   machiningInchargeName?: string;
   note?: string;
   userId: number;
+  expectedStageId?: number;
+  idempotencyKey?: string;
 }) {
   try {
     const result = await db.transaction(async (tx) => {
+      const idempotencyRecordId = await claimIdempotencyKey(
+        tx,
+        'batch_advance',
+        params.userId,
+        params.idempotencyKey,
+        hashIdempotencyPayload({
+          batchId: params.batchId,
+          expectedStageId: params.expectedStageId ?? null,
+          batchNumber: params.batchNumber?.trim() || null,
+          partName: params.partName?.trim() || null,
+          quantityIssued: params.quantityIssued ?? null,
+          piecesQuantity: params.piecesQuantity ?? null,
+          quantityProcessed: params.quantityProcessed ?? null,
+          quantityRejected: params.quantityRejected ?? null,
+          rejectionReason: params.rejectionReason?.trim() || null,
+          supplierName: params.supplierName?.trim() || null,
+          invoiceNumber: params.invoiceNumber?.trim() || null,
+          invoiceDate: params.invoiceDate?.trim() || null,
+          bendingInchargeName: params.bendingInchargeName?.trim() || null,
+          machiningInchargeName: params.machiningInchargeName?.trim() || null,
+          note: params.note?.trim() || null,
+        })
+      );
+
+      // Row-level lock on the batch prevents concurrent double-advances / overselling
       const batchRows = await tx
         .select()
         .from(batches)
         .where(eq(batches.id, params.batchId))
+        .for('update')
         .limit(1);
       const batch = batchRows[0];
       if (!batch) {
         throw new DomainError('Batch not found.', 404);
       }
 
+      if (
+        params.expectedStageId !== undefined &&
+        batch.currentStageId !== params.expectedStageId
+      ) {
+        throw new DomainError(
+          'Batch stage has already changed (likely updated by another user). Please refresh and try again.',
+          409
+        );
+      }
+
+      // Lock material row so ledger checks + stock issue + reorder alert evaluation are atomic
       const matRows = await tx
         .select()
         .from(materials)
         .where(eq(materials.id, batch.materialId))
+        .for('update')
         .limit(1);
       const material = matRows[0];
 
@@ -707,13 +945,23 @@ export async function advanceBatch(params: {
             `Quantity Issued must be a positive number when advancing from ${currentStage.name} to ${nextStage.name}.`
           );
         }
-        if (rawIssued > batch.quantity + 1e-6) {
+        if (batch.quantity <= 0 || rawIssued > batch.quantity + 1e-6) {
           throw new DomainError(
             `Quantity Issued (${rawIssued}${batchUnit ? ` ${batchUnit}` : ''}) cannot exceed available batch quantity (${batch.quantity}${batchUnit ? ` ${batchUnit}` : ''}).`
           );
         }
 
         const issuedQty = Math.min(Number(rawIssued.toFixed(4)), batch.quantity);
+        const ledger = await getMaterialStockSummary(tx, batch.materialId);
+        const projectedLedger = Number((ledger.currentStock - issuedQty).toFixed(4));
+        if (projectedLedger < 0) {
+          throw new DomainError(
+            `Insufficient raw material stock. Only ${Number(ledger.currentStock.toFixed(4))}${
+              batchUnit ? ` ${batchUnit}` : ''
+            } available in ledger.`
+          );
+        }
+
         const remainingDiff = Number((batch.quantity - issuedQty).toFixed(4));
         const remainingQty = remainingDiff > 1e-6 ? remainingDiff : 0;
         const trimmedSupplierName = params.supplierName?.trim() || null;
@@ -889,6 +1137,13 @@ export async function advanceBatch(params: {
           );
         }
 
+        await finalizeIdempotencyKey(tx, idempotencyRecordId, {
+          batchId: updatedBatch.id,
+          fromStage: currentStage.name,
+          toStage: nextStage.name,
+          issuedQuantity: issuedQty,
+        });
+
         return {
           batch: updatedBatch,
           remainingBatch,
@@ -930,6 +1185,14 @@ export async function advanceBatch(params: {
           'Quantity Rejected must be a non-negative whole number.'
         );
       }
+      if (batch.piecesQuantity !== null && rawProcessed > batch.piecesQuantity) {
+        const avail = Math.max(0, batch.piecesQuantity);
+        throw new DomainError(
+          `Insufficient available quantity. Only ${avail} ${
+            avail === 1 ? 'piece is' : 'pieces are'
+          } available.`
+        );
+      }
       if (rawRejected > rawProcessed) {
         throw new DomainError(
           `Quantity Rejected (${rawRejected}) cannot exceed Quantity Processed (${rawProcessed}).`
@@ -937,6 +1200,19 @@ export async function advanceBatch(params: {
       }
 
       const goodQty = rawProcessed - rawRejected;
+      if (
+        params.piecesQuantity !== undefined &&
+        params.piecesQuantity !== null &&
+        params.quantityProcessed !== undefined &&
+        params.quantityProcessed !== null &&
+        Number(params.piecesQuantity) > goodQty
+      ) {
+        throw new DomainError(
+          `Insufficient available quantity. Only ${goodQty} ${
+            goodQty === 1 ? 'piece is' : 'pieces are'
+          } available.`
+        );
+      }
       const trimmedReason = params.rejectionReason?.trim() || null;
       const isBendingTransition = currentStage.sequence === 2;
       const isMachiningTransition = currentStage.sequence === 3;
@@ -1068,6 +1344,14 @@ export async function advanceBatch(params: {
         );
       }
 
+      await finalizeIdempotencyKey(tx, idempotencyRecordId, {
+        batchId: updatedBatch.id,
+        fromStage: currentStage.name,
+        toStage: nextStage.name,
+        goodQuantity: goodQty,
+        quantityRejected: rawRejected,
+      });
+
       return {
         batch: updatedBatch,
         remainingBatch: null,
@@ -1135,6 +1419,7 @@ export async function updateStageBatchNumber(params: {
         .select()
         .from(batches)
         .where(eq(batches.id, params.batchId))
+        .for('update')
         .limit(1);
       const batch = batchRows[0];
       if (!batch) {
@@ -1494,6 +1779,8 @@ export async function bulkImportMaterialsWithOpeningStock(params: {
       const prefix = `BATCH-${y}${m}${d}-`;
       let nextSeq = 1;
 
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('generate_batch_id'))`);
+
       const existingBatch = await tx
         .select({ id: batches.id })
         .from(batches)
@@ -1811,6 +2098,7 @@ export async function bulkUpdateStockFromUpload(params: {
   movementType: 'receipt' | 'adjustment';
   movementDate: Date;
   userId: number;
+  idempotencyKey?: string;
 }): Promise<BulkStockUpdateResult> {
   if (!Array.isArray(params.rows) || params.rows.length === 0) {
     throw new DomainError('No rows provided for bulk stock update.');
@@ -1823,9 +2111,21 @@ export async function bulkUpdateStockFromUpload(params: {
   const batchPrefix = `BATCH-${y}${m}${d}-`;
 
   const txOutcome = await db.transaction(async (tx) => {
+    const idempotencyRecordId = await claimIdempotencyKey(
+      tx,
+      'bulk_stock_update',
+      params.userId,
+      params.idempotencyKey,
+      hashIdempotencyPayload({
+        movementType: params.movementType,
+        movementDate: params.movementDate.toISOString(),
+        rows: params.rows,
+      })
+    );
+
     const [activeMaterials, activeParts, activeStages] = await Promise.all([
-      tx.select().from(materials).where(eq(materials.active, true)),
-      tx.select().from(parts).where(eq(parts.active, true)),
+      tx.select().from(materials).where(eq(materials.active, true)).for('update'),
+      tx.select().from(parts).where(eq(parts.active, true)).for('update'),
       tx
         .select()
         .from(stages)
@@ -1842,13 +2142,26 @@ export async function bulkUpdateStockFromUpload(params: {
     const stage1 = activeStages[0] ?? null;
 
     let nextBatchSeq = 1;
+    const existingBatchNumbersLower = new Set<string>();
     if (params.movementType === 'receipt' && stage1) {
-      const existingBatch = await tx
-        .select({ id: batches.id })
-        .from(batches)
-        .where(sql`${batches.id} LIKE ${batchPrefix + '%'}`)
-        .orderBy(desc(batches.id))
-        .limit(1);
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('generate_batch_id'))`);
+      const [existingBatch, allBatchNumbers] = await Promise.all([
+        tx
+          .select({ id: batches.id })
+          .from(batches)
+          .where(sql`${batches.id} LIKE ${batchPrefix + '%'}`)
+          .orderBy(desc(batches.id))
+          .limit(1),
+        tx
+          .select({ batchNumber: batches.batchNumber })
+          .from(batches)
+          .where(sql`${batches.batchNumber} IS NOT NULL AND trim(${batches.batchNumber}) <> ''`),
+      ]);
+      for (const b of allBatchNumbers) {
+        if (b.batchNumber) {
+          existingBatchNumbersLower.add(b.batchNumber.trim().toLowerCase());
+        }
+      }
       if (existingBatch.length > 0) {
         const parsedSeq = Number.parseInt(
           existingBatch[0].id.slice(batchPrefix.length),
@@ -1968,8 +2281,21 @@ export async function bulkUpdateStockFromUpload(params: {
         let createdBatchId: string | null = null;
 
         if (params.movementType === 'receipt' && stage1) {
+          const customRowBatchNo = rawRow.batchNumber?.trim() || '';
+          if (customRowBatchNo) {
+            const lowerRowBatchNo = customRowBatchNo.toLowerCase();
+            if (existingBatchNumbersLower.has(lowerRowBatchNo)) {
+              skippedRows.push({
+                rowNumber,
+                itemCode: matchedMaterial.code,
+                reason: `Skipped: duplicate batch number "${customRowBatchNo}".`,
+              });
+              continue;
+            }
+            existingBatchNumbersLower.add(lowerRowBatchNo);
+          }
           createdBatchId = `${batchPrefix}${String(nextBatchSeq).padStart(4, '0')}`;
-          const rowBatchNumber = rawRow.batchNumber?.trim() || createdBatchId;
+          const rowBatchNumber = customRowBatchNo || createdBatchId;
           nextBatchSeq += 1;
           createdBatchesCount += 1;
 
@@ -2135,6 +2461,10 @@ export async function bulkUpdateStockFromUpload(params: {
       timestamp: now,
     });
 
+    await finalizeIdempotencyKey(tx, idempotencyRecordId, {
+      updatedCount: updatedItems.length,
+    });
+
     return {
       movementType: params.movementType,
       updatedCount: updatedItems.length,
@@ -2224,6 +2554,7 @@ export async function bulkCreateProductsFromUpload(params: {
   rows: BulkNewProductInputRow[];
   movementDate: Date;
   userId: number;
+  idempotencyKey?: string;
 }): Promise<BulkNewProductResult> {
   if (!Array.isArray(params.rows) || params.rows.length === 0) {
     throw new DomainError('No product rows provided for creation.');
@@ -2236,6 +2567,19 @@ export async function bulkCreateProductsFromUpload(params: {
   const batchPrefix = `BATCH-${y}${m}${d}-`;
 
   const txOutcome = await db.transaction(async (tx) => {
+    const idempotencyRecordId = await claimIdempotencyKey(
+      tx,
+      'bulk_new_products',
+      params.userId,
+      params.idempotencyKey,
+      hashIdempotencyPayload({
+        movementDate: params.movementDate.toISOString(),
+        rows: params.rows,
+      })
+    );
+
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('bulk_create_products'))`);
+
     const [existingMaterials, existingParts, activeStages] = await Promise.all([
       tx.select({ code: materials.code }).from(materials),
       tx.select({ code: parts.code }).from(parts),
@@ -2253,16 +2597,29 @@ export async function bulkCreateProductsFromUpload(params: {
       existingParts.map((part) => part.code.trim().toUpperCase())
     );
     const seenInUpload = new Set<string>();
+    const existingBatchNumbersLower = new Set<string>();
     const stage1 = activeStages[0] ?? null;
 
     let nextBatchSeq = 1;
     if (stage1) {
-      const existingBatch = await tx
-        .select({ id: batches.id })
-        .from(batches)
-        .where(sql`${batches.id} LIKE ${batchPrefix + '%'}`)
-        .orderBy(desc(batches.id))
-        .limit(1);
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('generate_batch_id'))`);
+      const [existingBatch, allBatchNumbers] = await Promise.all([
+        tx
+          .select({ id: batches.id })
+          .from(batches)
+          .where(sql`${batches.id} LIKE ${batchPrefix + '%'}`)
+          .orderBy(desc(batches.id))
+          .limit(1),
+        tx
+          .select({ batchNumber: batches.batchNumber })
+          .from(batches)
+          .where(sql`${batches.batchNumber} IS NOT NULL AND trim(${batches.batchNumber}) <> ''`),
+      ]);
+      for (const b of allBatchNumbers) {
+        if (b.batchNumber) {
+          existingBatchNumbersLower.add(b.batchNumber.trim().toLowerCase());
+        }
+      }
       if (existingBatch.length > 0) {
         const parsedSeq = Number.parseInt(
           existingBatch[0].id.slice(batchPrefix.length),
@@ -2391,6 +2748,19 @@ export async function bulkCreateProductsFromUpload(params: {
           reason: 'Item Code already exists in Parts Master.',
         });
         continue;
+      }
+
+      if (productType === 'material' && openingQty > 0 && customBatchNo) {
+        const lowerNo = customBatchNo.toLowerCase();
+        if (existingBatchNumbersLower.has(lowerNo)) {
+          skippedRows.push({
+            rowNumber,
+            itemCode,
+            reason: `Duplicate batch number "${customBatchNo}".`,
+          });
+          continue;
+        }
+        existingBatchNumbersLower.add(lowerNo);
       }
 
       seenInUpload.add(itemCode);
@@ -2585,6 +2955,10 @@ export async function bulkCreateProductsFromUpload(params: {
         skippedCodes: skippedRows.map((s) => s.itemCode),
       }),
       timestamp: now,
+    });
+
+    await finalizeIdempotencyKey(tx, idempotencyRecordId, {
+      createdCount: createdItems.length,
     });
 
     return {

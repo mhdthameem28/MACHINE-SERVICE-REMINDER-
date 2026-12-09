@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { formatWithUnit, todayInputValue } from '../lib/format';
+import { createIdempotencyKey, formatWithUnit, todayInputValue } from '../lib/format';
 import { MaterialStockRow } from './DashboardPage';
 
 const ADJUSTMENT_REASONS = [
@@ -26,6 +26,8 @@ export const StockAdjustmentPage: React.FC = () => {
   const [movementDate, setMovementDate] = useState(todayInputValue());
   const [note, setNote] = useState('');
 
+  const submittingRef = useRef(false);
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(() => createIdempotencyKey());
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -63,6 +65,7 @@ export const StockAdjustmentPage: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     setError(null);
     setSuccessMsg(null);
 
@@ -87,6 +90,7 @@ export const StockAdjustmentPage: React.FC = () => {
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const res = await apiFetch<{
@@ -95,12 +99,16 @@ export const StockAdjustmentPage: React.FC = () => {
         reorderAlertTriggered: boolean;
       }>('/api/stock/adjust', {
         method: 'POST',
+        headers: {
+          'Idempotency-Key': idempotencyKey,
+        },
         body: JSON.stringify({
           materialId: selectedMaterial.id,
           quantity: signedQty,
           reason: finalReason,
           movementDate,
           note: note.trim() || undefined,
+          idempotencyKey,
         }),
       });
 
@@ -115,10 +123,12 @@ export const StockAdjustmentPage: React.FC = () => {
       setAmount('');
       setNote('');
       setCustomReason('');
+      setIdempotencyKey(createIdempotencyKey());
       await loadMaterials();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to record adjustment');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -152,6 +162,7 @@ export const StockAdjustmentPage: React.FC = () => {
 
       <form
         onSubmit={handleSubmit}
+        noValidate
         className="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8 space-y-5"
       >
         <div>

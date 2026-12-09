@@ -90,7 +90,16 @@ export const ReportsPage: React.FC = () => {
     return params.toString();
   }, [startDate, endDate, materialOrPartFilter, userId]);
 
+  const dateRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
+
   const loadReport = useCallback(async () => {
+    if (startDate && endDate && startDate > endDate) {
+      setReport(null);
+      setLoading(false);
+      setError('Invalid date range. End date cannot be earlier than start date.');
+      return;
+    }
+
     setLoading(true);
     setError(null);
     try {
@@ -103,13 +112,17 @@ export const ReportsPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [apiFetch, activeReport, buildQueryString]);
+  }, [apiFetch, activeReport, buildQueryString, startDate, endDate]);
 
   useEffect(() => {
     loadReport();
   }, [loadReport]);
 
   const handleExport = async (format: 'csv' | 'xlsx') => {
+    if (dateRangeInvalid) {
+      setError('Invalid date range. End date cannot be earlier than start date.');
+      return;
+    }
     setExporting(format);
     setError(null);
     try {
@@ -222,7 +235,7 @@ export const ReportsPage: React.FC = () => {
           <button
             type="button"
             onClick={() => handleExport('csv')}
-            disabled={exporting !== null || loading}
+            disabled={exporting !== null || loading || dateRangeInvalid}
             className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shadow-sm"
           >
             <Download className="w-3.5 h-3.5" />
@@ -231,7 +244,7 @@ export const ReportsPage: React.FC = () => {
           <button
             type="button"
             onClick={() => handleExport('xlsx')}
-            disabled={exporting !== null || loading}
+            disabled={exporting !== null || loading || dateRangeInvalid}
             className="px-3.5 py-2 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 shadow-sm disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />

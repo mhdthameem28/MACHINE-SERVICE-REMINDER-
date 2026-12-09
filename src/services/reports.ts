@@ -13,6 +13,8 @@ import {
   users,
 } from '../db/schema.ts';
 
+import { DomainError } from './production.ts';
+
 export type ReportType =
   | 'current-stock'
   | 'reorder-level'
@@ -46,17 +48,25 @@ function parseDateRange(filters: ReportFilters) {
   let end: Date | undefined;
   if (filters.startDate) {
     const d = new Date(filters.startDate);
-    if (!Number.isNaN(d.getTime())) {
-      d.setUTCHours(0, 0, 0, 0);
-      start = d;
+    if (Number.isNaN(d.getTime())) {
+      throw new DomainError('Invalid start date.', 400);
     }
+    d.setUTCHours(0, 0, 0, 0);
+    start = d;
   }
   if (filters.endDate) {
     const d = new Date(filters.endDate);
-    if (!Number.isNaN(d.getTime())) {
-      d.setUTCHours(23, 59, 59, 999);
-      end = d;
+    if (Number.isNaN(d.getTime())) {
+      throw new DomainError('Invalid end date.', 400);
     }
+    d.setUTCHours(23, 59, 59, 999);
+    end = d;
+  }
+  if (start && end && start.getTime() > end.getTime()) {
+    throw new DomainError(
+      'Invalid date range. End date cannot be earlier than start date.',
+      400
+    );
   }
   return { start, end };
 }
@@ -80,13 +90,9 @@ export async function runReport(
         .where(and(...matConditions))
         .orderBy(asc(materials.code));
 
-      const movConditions = [];
-      if (start) movConditions.push(gte(stockMovements.movementDate, start));
-      if (end) movConditions.push(lte(stockMovements.movementDate, end));
-      if (filters.materialId) movConditions.push(eq(stockMovements.materialId, filters.materialId));
-      if (filters.userId) movConditions.push(eq(stockMovements.userId, filters.userId));
-
-      const movQuery = db
+      // Live cumulative stock across ALL movements (never narrowed by date/user filters)
+      // Ensures dashboard, material ledger, reorder alerts, and Current Stock report always agree.
+      const liveLedgerQuery = db
         .select({
           materialId: stockMovements.materialId,
           receipts: sql<number>`COALESCE(SUM(CASE WHEN ${stockMovements.type} = 'receipt' THEN ${stockMovements.quantity} ELSE 0 END), 0)::double precision`,
@@ -97,48 +103,119 @@ export async function runReport(
         })
         .from(stockMovements);
 
-      const ledgerRows = movConditions.length
-        ? await movQuery.where(and(...movConditions)).groupBy(stockMovements.materialId)
-        : await movQuery.groupBy(stockMovements.materialId);
+      const liveLedgerRows = filters.materialId
+        ? await liveLedgerQuery
+            .where(eq(stockMovements.materialId, filters.materialId))
+            .groupBy(stockMovements.materialId)
+        : await liveLedgerQuery.groupBy(stockMovements.materialId);
 
-      const ledgerMap = new Map(ledgerRows.map((l) => [l.materialId, l]));
+      const liveLedgerMap = new Map(liveLedgerRows.map((l) => [l.materialId, l]));
+
+      const hasPeriodFilter = Boolean(start || end || filters.userId);
+      let periodLedgerMap = liveLedgerMap;
+      if (hasPeriodFilter && type === 'current-stock') {
+        const movConditions = [];
+        if (start) movConditions.push(gte(stockMovements.movementDate, start));
+        if (end) movConditions.push(lte(stockMovements.movementDate, end));
+        if (filters.materialId) movConditions.push(eq(stockMovements.materialId, filters.materialId));
+        if (filters.userId) movConditions.push(eq(stockMovements.userId, filters.userId));
+
+        const periodRows = await db
+          .select({
+            materialId: stockMovements.materialId,
+            receipts: sql<number>`COALESCE(SUM(CASE WHEN ${stockMovements.type} = 'receipt' THEN ${stockMovements.quantity} ELSE 0 END), 0)::double precision`,
+            issues: sql<number>`COALESCE(SUM(CASE WHEN ${stockMovements.type} = 'issue' THEN ${stockMovements.quantity} ELSE 0 END), 0)::double precision`,
+            adjustments: sql<number>`COALESCE(SUM(CASE WHEN ${stockMovements.type} = 'adjustment' THEN ${stockMovements.quantity} ELSE 0 END), 0)::double precision`,
+            currentStock: sql<number>`COALESCE(SUM(CASE WHEN ${stockMovements.type} = 'receipt' THEN ${stockMovements.quantity} WHEN ${stockMovements.type} = 'issue' THEN -${stockMovements.quantity} WHEN ${stockMovements.type} = 'adjustment' THEN ${stockMovements.quantity} ELSE 0 END), 0)::double precision`,
+            lastMovementDate: sql<string | null>`MAX(${stockMovements.movementDate})`,
+          })
+          .from(stockMovements)
+          .where(and(...movConditions))
+          .groupBy(stockMovements.materialId);
+        periodLedgerMap = new Map(periodRows.map((l) => [l.materialId, l]));
+      }
+
+      // Historical stock as of selected end date (cumulative up to endDate across all users)
+      let asOfMap: Map<number, number> | null = null;
+      if (end && type === 'current-stock') {
+        const asOfConditions = [lte(stockMovements.movementDate, end)];
+        if (filters.materialId) asOfConditions.push(eq(stockMovements.materialId, filters.materialId));
+        const asOfRows = await db
+          .select({
+            materialId: stockMovements.materialId,
+            stockAsOf: sql<number>`COALESCE(SUM(CASE WHEN ${stockMovements.type} = 'receipt' THEN ${stockMovements.quantity} WHEN ${stockMovements.type} = 'issue' THEN -${stockMovements.quantity} WHEN ${stockMovements.type} = 'adjustment' THEN ${stockMovements.quantity} ELSE 0 END), 0)::double precision`,
+          })
+          .from(stockMovements)
+          .where(and(...asOfConditions))
+          .groupBy(stockMovements.materialId);
+        asOfMap = new Map(asOfRows.map((r) => [r.materialId, r.stockAsOf]));
+      }
 
       if (type === 'current-stock') {
+        const endDateLabel = end ? end.toISOString().slice(0, 10) : null;
         const rows = materialRows.map((m) => {
-          const l = ledgerMap.get(m.id);
-          const stock = Number((l?.currentStock ?? 0).toFixed(3));
+          const live = liveLedgerMap.get(m.id);
+          const period = periodLedgerMap.get(m.id);
+          const currentStock = Number((live?.currentStock ?? 0).toFixed(4));
+          const stockAsOf =
+            asOfMap !== null ? Number((asOfMap.get(m.id) ?? 0).toFixed(4)) : undefined;
+
           return {
             code: m.code,
             name: m.name,
             unit: m.unit,
-            receipts: Number((l?.receipts ?? 0).toFixed(3)),
-            issues: Number((l?.issues ?? 0).toFixed(3)),
-            adjustments: Number((l?.adjustments ?? 0).toFixed(3)),
-            currentStock: stock,
+            receipts: Number((period?.receipts ?? 0).toFixed(4)),
+            issues: Number((period?.issues ?? 0).toFixed(4)),
+            adjustments: Number((period?.adjustments ?? 0).toFixed(4)),
+            ...(stockAsOf !== undefined ? { stockAsOfDate: stockAsOf } : {}),
+            currentStock,
             reorderLevel: m.reorderLevel,
-            status: stock <= m.reorderLevel ? 'Below Reorder' : 'Healthy',
-            lastMovementDate: l?.lastMovementDate
-              ? new Date(l.lastMovementDate).toISOString().slice(0, 10)
+            status: currentStock <= m.reorderLevel ? 'Below Reorder' : 'Healthy',
+            lastMovementDate: (hasPeriodFilter ? period?.lastMovementDate : live?.lastMovementDate)
+              ? new Date(
+                  (hasPeriodFilter ? period?.lastMovementDate : live?.lastMovementDate)!
+                )
+                  .toISOString()
+                  .slice(0, 10)
+              : live?.lastMovementDate
+              ? new Date(live.lastMovementDate).toISOString().slice(0, 10)
               : '-',
           };
         });
 
         const belowCount = rows.filter((r) => r.status === 'Below Reorder').length;
+        const columns: ReportResult['columns'] = [
+          { key: 'code', label: 'Code' },
+          { key: 'name', label: 'Material' },
+          { key: 'unit', label: 'Unit' },
+          {
+            key: 'receipts',
+            label: hasPeriodFilter ? 'Period Receipts' : 'Receipts',
+            numeric: true,
+          },
+          {
+            key: 'issues',
+            label: hasPeriodFilter ? 'Period Issues' : 'Issues',
+            numeric: true,
+          },
+          {
+            key: 'adjustments',
+            label: hasPeriodFilter ? 'Period Adjustments' : 'Adjustments',
+            numeric: true,
+          },
+          ...(endDateLabel
+            ? [{ key: 'stockAsOfDate', label: `Stock As Of ${endDateLabel}`, numeric: true }]
+            : []),
+          { key: 'currentStock', label: 'Current Available Stock', numeric: true },
+          { key: 'reorderLevel', label: 'Reorder Level', numeric: true },
+          { key: 'status', label: 'Status' },
+          { key: 'lastMovementDate', label: 'Last Movement' },
+        ];
+
         return {
           type,
           title: 'Current Stock Report',
-          columns: [
-            { key: 'code', label: 'Code' },
-            { key: 'name', label: 'Material' },
-            { key: 'unit', label: 'Unit' },
-            { key: 'receipts', label: 'Receipts', numeric: true },
-            { key: 'issues', label: 'Issues', numeric: true },
-            { key: 'adjustments', label: 'Adjustments', numeric: true },
-            { key: 'currentStock', label: 'Current Stock', numeric: true },
-            { key: 'reorderLevel', label: 'Reorder Level', numeric: true },
-            { key: 'status', label: 'Status' },
-            { key: 'lastMovementDate', label: 'Last Movement' },
-          ],
+          columns,
           rows,
           summary: [
             { label: 'Materials Listed', value: String(rows.length) },
@@ -147,21 +224,21 @@ export async function runReport(
         };
       }
 
-      // reorder-level
+      // reorder-level — always evaluate against live cumulative stock
       const rows = materialRows
         .map((m) => {
-          const l = ledgerMap.get(m.id);
-          const stock = Number((l?.currentStock ?? 0).toFixed(3));
+          const live = liveLedgerMap.get(m.id);
+          const stock = Number((live?.currentStock ?? 0).toFixed(4));
           return {
             code: m.code,
             name: m.name,
             unit: m.unit,
             currentStock: stock,
             reorderLevel: m.reorderLevel,
-            deficit: Number(Math.max(0, m.reorderLevel - stock).toFixed(3)),
+            deficit: Number(Math.max(0, m.reorderLevel - stock).toFixed(4)),
             alertSent: m.reorderAlertSent ? 'Yes' : 'No',
-            lastMovementDate: l?.lastMovementDate
-              ? new Date(l.lastMovementDate).toISOString().slice(0, 10)
+            lastMovementDate: live?.lastMovementDate
+              ? new Date(live.lastMovementDate).toISOString().slice(0, 10)
               : '-',
           };
         })
@@ -972,6 +1049,7 @@ export async function runReport(
       ],
     };
   } catch (error) {
+    if (error instanceof DomainError) throw error;
     console.error('Failed to execute report query:', error);
     throw new Error('Failed to generate report.', { cause: error });
   }
