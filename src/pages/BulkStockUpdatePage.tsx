@@ -802,7 +802,9 @@ export const BulkStockUpdatePage: React.FC<BulkStockUpdatePageProps> = ({
           <p className="text-sm text-slate-500 mt-1">
             {uploadMode === 'new-products'
               ? 'First-time catalog upload: create brand-new Raw Materials and Cut Pieces Parts together in one CSV or Excel sheet with optional opening stock (no stock adjustments).'
-              : 'Update stock receipts or adjustments for existing Raw Materials (new Stage 01 batches) and Cut Pieces Parts (Cut Parts Inventory).'}
+              : uploadMode === 'adjustment'
+              ? 'Apply positive or negative product-level stock adjustments directly in the stock ledger (no new batches created) for existing Raw Materials and Cut Pieces Parts.'
+              : 'Record stock receipts for existing Raw Materials (creating Stage 01 receipt batches) and Cut Pieces Parts (Cut Parts Inventory).'}
           </p>
         </div>
 
@@ -920,7 +922,7 @@ export const BulkStockUpdatePage: React.FC<BulkStockUpdatePageProps> = ({
               {uploadMode === 'receipt'
                 ? 'Existing items: Raw Materials create new Stage 01 batches + stock; Cut Pieces Parts save to Cut Parts Inventory.'
                 : uploadMode === 'adjustment'
-                ? 'Existing items: records positive or negative stock corrections in each item ledger.'
+                ? 'Existing items: updates product-level stock ledger balances directly (no adjustment batches created).'
                 : 'Brand-new items: creates Raw Materials & Cut Parts together for the first time with optional Opening Stock (no adjustments).'}
             </p>
           </div>
@@ -1153,10 +1155,12 @@ export const BulkStockUpdatePage: React.FC<BulkStockUpdatePageProps> = ({
                   {submitResult.updatedCount === 1 ? '' : 's'} updated)
                 </h3>
                 <p className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
-                  Raw Material Batches Created:{' '}
-                  {submitResult.createdBatchesCount ??
-                    submitResult.updatedItems.filter((i) => Boolean(i.batchId)).length}{' '}
-                  · Cut Parts Saved to Inventory: {submitResult.partUpdatedCount}
+                  {submitResult.movementType === 'adjustment'
+                    ? `Product Stock Ledger Updated (No Batches Created): ${submitResult.materialUpdatedCount} Raw Material(s) · Cut Parts Updated: ${submitResult.partUpdatedCount}`
+                    : `Raw Material Batches Created: ${
+                        submitResult.createdBatchesCount ??
+                        submitResult.updatedItems.filter((i) => Boolean(i.batchId)).length
+                      } · Cut Parts Saved to Inventory: ${submitResult.partUpdatedCount}`}
                   {submitResult.reorderAlertCount > 0
                     ? ` · ${submitResult.reorderAlertCount} reorder alert(s) triggered`
                     : ''}
@@ -1268,7 +1272,9 @@ export const BulkStockUpdatePage: React.FC<BulkStockUpdatePageProps> = ({
                             Cut Parts Inventory
                           </span>
                         ) : (
-                          <span className="text-slate-500">Stock Ledger</span>
+                          <span className="font-medium text-slate-700">
+                            Product Stock Ledger (No Batch)
+                          </span>
                         )}
                       </td>
                       <td className="px-3.5 py-2.5 text-right font-mono tabular-nums font-semibold text-slate-900">
@@ -1529,7 +1535,7 @@ export const BulkStockUpdatePage: React.FC<BulkStockUpdatePageProps> = ({
                         <span className="text-indigo-700 font-medium">
                           {uploadMode === 'receipt'
                             ? 'Raw Material → New Stage 01 Batch'
-                            : 'Raw Material → Stock Ledger'}
+                            : 'Raw Material → Product Stock Ledger (No Batch)'}
                         </span>
                       ) : row.matchedType === 'part' ? (
                         <span className="text-emerald-700 font-medium">

@@ -58,6 +58,7 @@ interface BatchDetailData {
     createdByName: string;
     createdByEmail: string;
   };
+  materialCurrentStock?: number;
   history: {
     id: number;
     stageId: number;
@@ -264,13 +265,17 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
       }
 
       const issuedNum = Number(issuedInput);
+      const maxBatchAndLedger =
+        data.materialCurrentStock !== undefined
+          ? Math.max(0, Math.min(data.batch.quantity, data.materialCurrentStock))
+          : data.batch.quantity;
       if (!Number.isFinite(issuedNum) || issuedNum <= 0) {
         setPromptError('Quantity Issued must be a positive number.');
         return;
       }
-      if (issuedNum > data.batch.quantity + 1e-6) {
+      if (issuedNum > maxBatchAndLedger + 1e-6) {
         setPromptError(
-          `Quantity Issued (${formatWithUnit(issuedNum, data.batch.materialUnit)}) cannot exceed available quantity (${formatWithUnit(data.batch.quantity, data.batch.materialUnit)}).`
+          `Quantity Issued (${formatWithUnit(issuedNum, data.batch.materialUnit)}) cannot exceed available quantity (${formatWithUnit(maxBatchAndLedger, data.batch.materialUnit)}).`
         );
         return;
       }
@@ -483,6 +488,7 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
 
   const {
     batch,
+    materialCurrentStock,
     history,
     scrapEntries = [],
     activeStages,
@@ -496,12 +502,16 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
     0
   );
 
+  const maxStage1Issuable =
+    materialCurrentStock !== undefined
+      ? Math.max(0, Math.min(batch.quantity, materialCurrentStock))
+      : batch.quantity;
   const parsedIssued = Number(issuedInput);
   const validIssued =
     issuedInput.trim() !== '' &&
     Number.isFinite(parsedIssued) &&
     parsedIssued > 0 &&
-    parsedIssued <= batch.quantity + 1e-6;
+    parsedIssued <= maxStage1Issuable + 1e-6;
   const computedRemainingQty =
     issuedInput.trim() !== '' && Number.isFinite(parsedIssued)
       ? Math.max(0, Number((batch.quantity - parsedIssued).toFixed(4)))
@@ -596,6 +606,11 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
           <div className="mt-1 font-mono text-xs text-slate-600 tabular-nums">
             Batch Raw Quantity: {formatWithUnit(batch.quantity, batch.materialUnit)}
           </div>
+          {materialCurrentStock !== undefined && (
+            <div className="mt-0.5 font-mono text-xs text-indigo-700 font-medium tabular-nums">
+              Total Product Available Stock: {formatWithUnit(materialCurrentStock, batch.materialUnit)}
+            </div>
+          )}
         </div>
 
         <div className="bg-white border border-slate-200 rounded-2xl shadow-sm p-5">
@@ -1102,26 +1117,34 @@ export const BatchDetailPage: React.FC<BatchDetailPageProps> = ({
                       </label>
                       <button
                         type="button"
-                        onClick={() => setIssuedInput(String(batch.quantity))}
+                        onClick={() => setIssuedInput(String(maxStage1Issuable))}
                         className="text-[11px] font-medium text-indigo-600 hover:text-indigo-700"
                       >
-                        Use full ({formatWithUnit(batch.quantity, batch.materialUnit)})
+                        Use full ({formatWithUnit(maxStage1Issuable, batch.materialUnit)})
                       </button>
                     </div>
                     <input
                       type="number"
                       min="0.0001"
-                      max={batch.quantity}
+                      max={maxStage1Issuable}
                       step="any"
                       value={issuedInput}
                       onChange={(e) => setIssuedInput(e.target.value)}
-                      placeholder={String(batch.quantity)}
+                      placeholder={String(maxStage1Issuable)}
                       required
                       className="w-full px-3.5 py-2.5 text-sm font-normal tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-colors"
                     />
                     <div className="mt-1 text-[11px] text-slate-500 font-mono">
-                      Available in {batch.stageName}: {formatWithUnit(batch.quantity, batch.materialUnit)}
+                      Available in {batch.stageName} lot: {formatWithUnit(batch.quantity, batch.materialUnit)}
+                      {materialCurrentStock !== undefined
+                        ? ` · Total product stock: ${formatWithUnit(materialCurrentStock, batch.materialUnit)}`
+                        : ''}
                     </div>
+                    {materialCurrentStock !== undefined && materialCurrentStock > batch.quantity + 1e-6 && (
+                      <div className="mt-1 text-[11px] text-indigo-700">
+                        To issue across multiple lots or adjusted product stock at once, use &ldquo;Issue to {nextStage.name}&rdquo; on the Batches page.
+                      </div>
+                    )}
                   </div>
 
                   <div

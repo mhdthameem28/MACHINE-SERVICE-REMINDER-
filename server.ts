@@ -46,6 +46,10 @@ import {
   getAllMaterialsWithStock,
   getAllPartsWithStock,
   getKnownPartNames,
+  getMaterialStockSummary,
+  getStockAdjustmentHistory,
+  isLegacyAdjustmentOnlyBatchSql,
+  issueMaterialToProduction,
   receiveStock,
   updateStageBatchNumber,
 } from './src/services/production.ts';
@@ -357,10 +361,23 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) =
       Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - 29)
     );
 
+    const activeStages = await db
+      .select()
+      .from(stages)
+      .where(eq(stages.active, true))
+      .orderBy(asc(stages.sequence), asc(stages.id));
+
+    const stage1Id = activeStages[0]?.id ?? null;
+    const isVisibleActiveBatch = stage1Id
+      ? sql`NOT (${batches.currentStageId} = ${stage1Id} AND (${batches.quantity} <= 1e-6 OR ${isLegacyAdjustmentOnlyBatchSql(
+          batches.id,
+          batches.note
+        )}))`
+      : sql`TRUE`;
+
     const [
       materialList,
       partList,
-      activeStages,
       recentBatches,
       stageDistribution,
       stageUnitRows,
@@ -373,11 +390,6 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) =
     ] = await Promise.all([
       getAllMaterialsWithStock(false),
       getAllPartsWithStock(false),
-      db
-        .select()
-        .from(stages)
-        .where(eq(stages.active, true))
-        .orderBy(asc(stages.sequence), asc(stages.id)),
       db
         .select({
           id: batches.id,
@@ -397,6 +409,7 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) =
         .innerJoin(materials, eq(batches.materialId, materials.id))
         .innerJoin(stages, eq(batches.currentStageId, stages.id))
         .innerJoin(users, eq(batches.createdBy, users.id))
+        .where(isVisibleActiveBatch)
         .orderBy(desc(batches.createdAt))
         .limit(10),
       db
@@ -409,7 +422,10 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) =
           totalRawQuantity: sql<number>`COALESCE(SUM(${batches.quantity}), 0)::double precision`,
         })
         .from(stages)
-        .leftJoin(batches, eq(batches.currentStageId, stages.id))
+        .leftJoin(
+          batches,
+          and(eq(batches.currentStageId, stages.id), isVisibleActiveBatch)
+        )
         .where(eq(stages.active, true))
         .groupBy(stages.id, stages.name, stages.sequence)
         .orderBy(asc(stages.sequence)),
@@ -421,6 +437,7 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) =
         })
         .from(batches)
         .innerJoin(materials, eq(batches.materialId, materials.id))
+        .where(isVisibleActiveBatch)
         .groupBy(batches.currentStageId, sql`COALESCE(${batches.unit}, ${materials.unit})`),
       db
         .select({
@@ -429,6 +446,7 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) =
         })
         .from(batches)
         .innerJoin(stages, eq(batches.currentStageId, stages.id))
+        .where(isVisibleActiveBatch)
         .groupBy(stages.sequence),
       db
         .select({
@@ -492,11 +510,34 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) =
       stageUnitsMap.set(row.stageId, list);
     }
 
-    const enrichedStageDistribution = stageDistribution.map((st) => ({
-      ...st,
-      totalRawQuantity: Number((st.totalRawQuantity ?? 0).toFixed(4)),
-      unitTotals: stageUnitsMap.get(st.stageId) ?? [],
-    }));
+    // Override Stage 01 raw store totals with the live product-level ledger sums so
+    // Dashboard Stage 01 stock, Batches product summary, and Current Stock Ledger match identically.
+    const rawLedgerUnitMap = new Map<string, number>();
+    let totalRawLedgerQty = 0;
+    for (const mat of materialList) {
+      if (mat.currentStock > 0) {
+        const unitKey = mat.unit || 'qty';
+        rawLedgerUnitMap.set(
+          unitKey,
+          Number(((rawLedgerUnitMap.get(unitKey) ?? 0) + mat.currentStock).toFixed(4))
+        );
+        totalRawLedgerQty = Number((totalRawLedgerQty + mat.currentStock).toFixed(4));
+      }
+    }
+    const rawLedgerUnitTotals = Array.from(rawLedgerUnitMap.entries()).map(
+      ([unit, total]) => ({ unit, total })
+    );
+
+    const enrichedStageDistribution = stageDistribution.map((st) => {
+      const isRawStage = stage1Id !== null ? st.stageId === stage1Id : st.sequence === 1;
+      return {
+        ...st,
+        totalRawQuantity: isRawStage
+          ? totalRawLedgerQty
+          : Number((st.totalRawQuantity ?? 0).toFixed(4)),
+        unitTotals: isRawStage ? rawLedgerUnitTotals : stageUnitsMap.get(st.stageId) ?? [],
+      };
+    });
 
     const dailyProdMap = new Map(dailyProdRows.map((r) => [r.dayKey, r]));
     const monthNames = [
@@ -729,6 +770,26 @@ app.post(
   }
 );
 
+app.get('/api/stock/adjustments', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const rawMatId = req.query.materialId ? Number(req.query.materialId) : undefined;
+    const rawLimit = req.query.limit ? Number(req.query.limit) : undefined;
+    const materialId =
+      rawMatId !== undefined && Number.isInteger(rawMatId) && rawMatId > 0
+        ? rawMatId
+        : undefined;
+    const limit =
+      rawLimit !== undefined && Number.isInteger(rawLimit) && rawLimit > 0
+        ? rawLimit
+        : 100;
+
+    const adjustments = await getStockAdjustmentHistory({ materialId, limit });
+    res.json({ adjustments });
+  } catch (err) {
+    handleRouteError(res, err, 'Failed to load stock adjustment history');
+  }
+});
+
 app.post(
   '/api/stock/adjust',
   requireAuth,
@@ -770,6 +831,69 @@ app.post(
       res.status(201).json(outcome);
     } catch (err) {
       handleRouteError(res, err, 'Failed to adjust stock');
+    }
+  }
+);
+
+app.post(
+  '/api/stock/issue',
+  requireAuth,
+  requireRole(['admin', 'operator']),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const materialId = Number(req.body?.materialId);
+      const quantityIssued = Number(req.body?.quantityIssued);
+      const rawUnit = req.body?.unit;
+      const unit =
+        rawUnit !== undefined && rawUnit !== null && String(rawUnit).trim() !== ''
+          ? normalizeReceiveUnit(rawUnit)
+          : undefined;
+      const partName = String(req.body?.partName ?? '').trim();
+      const batchNumber = req.body?.batchNumber ? String(req.body.batchNumber) : undefined;
+      const supplierName = req.body?.supplierName ? String(req.body.supplierName) : undefined;
+      const invoiceNumber = req.body?.invoiceNumber ? String(req.body.invoiceNumber) : undefined;
+      const invoiceDate = req.body?.invoiceDate ? String(req.body.invoiceDate) : undefined;
+      const dateStr = String(req.body?.movementDate ?? '');
+      const note = req.body?.note ? String(req.body.note) : undefined;
+
+      if (!Number.isInteger(materialId) || materialId <= 0) {
+        return res.status(400).json({ error: 'Please select a valid material.' });
+      }
+      if (!Number.isFinite(quantityIssued) || quantityIssued <= 0) {
+        return res.status(400).json({ error: 'Quantity to issue must be greater than zero.' });
+      }
+      if (rawUnit !== undefined && rawUnit !== null && String(rawUnit).trim() !== '' && !unit) {
+        return res.status(400).json({
+          error: 'Invalid unit. Allowed units: kg, sheets, rods, pcs, liters, meters, qty.',
+        });
+      }
+      if (!partName) {
+        return res.status(400).json({ error: 'Assigned Part Name is required.' });
+      }
+
+      const movementDate = dateStr ? new Date(dateStr) : new Date();
+      if (Number.isNaN(movementDate.getTime())) {
+        return res.status(400).json({ error: 'Invalid issue date.' });
+      }
+
+      const outcome = await issueMaterialToProduction({
+        materialId,
+        quantityIssued,
+        unit: unit ?? undefined,
+        partName,
+        batchNumber,
+        supplierName,
+        invoiceNumber,
+        invoiceDate,
+        movementDate,
+        note,
+        userId: req.authUser!.id,
+        idempotencyKey: extractIdempotencyKey(req),
+      });
+
+      res.status(201).json(outcome);
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to issue material to production');
     }
   }
 );
@@ -888,7 +1012,21 @@ app.post(
 
 app.get('/api/batches', requireAuth, async (_req: AuthRequest, res: Response) => {
   try {
-    const [batchRows, activeStages, knownPartNames] = await Promise.all([
+    const activeStages = await db
+      .select()
+      .from(stages)
+      .where(eq(stages.active, true))
+      .orderBy(asc(stages.sequence), asc(stages.id));
+
+    const stage1Id = activeStages[0]?.id ?? null;
+    const isVisibleActiveBatch = stage1Id
+      ? sql`NOT (${batches.currentStageId} = ${stage1Id} AND (${batches.quantity} <= 1e-6 OR ${isLegacyAdjustmentOnlyBatchSql(
+          batches.id,
+          batches.note
+        )}))`
+      : sql`TRUE`;
+
+    const [batchRows, knownPartNames, materialList] = await Promise.all([
       db
         .select({
           id: batches.id,
@@ -918,16 +1056,18 @@ app.get('/api/batches', requireAuth, async (_req: AuthRequest, res: Response) =>
         .innerJoin(materials, eq(batches.materialId, materials.id))
         .innerJoin(stages, eq(batches.currentStageId, stages.id))
         .innerJoin(users, eq(batches.createdBy, users.id))
+        .where(isVisibleActiveBatch)
         .orderBy(desc(batches.createdAt)),
-      db
-        .select()
-        .from(stages)
-        .where(eq(stages.active, true))
-        .orderBy(asc(stages.sequence), asc(stages.id)),
       getKnownPartNames(),
+      getAllMaterialsWithStock(false),
     ]);
 
-    res.json({ batches: batchRows, activeStages, knownPartNames });
+    res.json({
+      batches: batchRows,
+      activeStages,
+      knownPartNames,
+      materials: materialList,
+    });
   } catch (err) {
     handleRouteError(res, err, 'Failed to load batches');
   }
@@ -973,60 +1113,62 @@ app.get('/api/batches/:id', requireAuth, async (req: AuthRequest, res: Response)
       return res.status(404).json({ error: 'Batch not found.' });
     }
 
-    const [history, scrapEntries, activeStages, knownPartNames] = await Promise.all([
-      db
-        .select({
-          id: batchStageHistory.id,
-          batchId: batchStageHistory.batchId,
-          batchNumber: batchStageHistory.batchNumber,
-          stageId: batchStageHistory.stageId,
-          stageName: stages.name,
-          stageSequence: stages.sequence,
-          qtyIn: batchStageHistory.qtyIn,
-          qtyRejected: batchStageHistory.qtyRejected,
-          qtyOut: batchStageHistory.qtyOut,
-          rejectionReason: batchStageHistory.rejectionReason,
-          movedAt: batchStageHistory.movedAt,
-          movedBy: batchStageHistory.movedBy,
-          movedByName: users.name,
-          movedByEmail: users.email,
-          supplierName: batchStageHistory.supplierName,
-          invoiceNumber: batchStageHistory.invoiceNumber,
-          invoiceDate: batchStageHistory.invoiceDate,
-          inchargeName: batchStageHistory.inchargeName,
-          note: batchStageHistory.note,
-        })
-        .from(batchStageHistory)
-        .innerJoin(stages, eq(batchStageHistory.stageId, stages.id))
-        .innerJoin(users, eq(batchStageHistory.movedBy, users.id))
-        .where(eq(batchStageHistory.batchId, batchId))
-        .orderBy(asc(batchStageHistory.movedAt), asc(batchStageHistory.id)),
-      db
-        .select({
-          id: scrapLogs.id,
-          stageId: scrapLogs.stageId,
-          stageName: stages.name,
-          stageSequence: stages.sequence,
-          partName: scrapLogs.partName,
-          quantityProcessed: scrapLogs.quantityProcessed,
-          quantityRejected: scrapLogs.quantityRejected,
-          quantityGood: scrapLogs.quantityGood,
-          reason: scrapLogs.reason,
-          loggedAt: scrapLogs.loggedAt,
-          loggedByName: users.name,
-        })
-        .from(scrapLogs)
-        .innerJoin(stages, eq(scrapLogs.stageId, stages.id))
-        .innerJoin(users, eq(scrapLogs.loggedBy, users.id))
-        .where(eq(scrapLogs.batchId, batchId))
-        .orderBy(desc(scrapLogs.loggedAt), desc(scrapLogs.id)),
-      db
-        .select()
-        .from(stages)
-        .where(eq(stages.active, true))
-        .orderBy(asc(stages.sequence), asc(stages.id)),
-      getKnownPartNames(),
-    ]);
+    const [history, scrapEntries, activeStages, knownPartNames, matStock] =
+      await Promise.all([
+        db
+          .select({
+            id: batchStageHistory.id,
+            batchId: batchStageHistory.batchId,
+            batchNumber: batchStageHistory.batchNumber,
+            stageId: batchStageHistory.stageId,
+            stageName: stages.name,
+            stageSequence: stages.sequence,
+            qtyIn: batchStageHistory.qtyIn,
+            qtyRejected: batchStageHistory.qtyRejected,
+            qtyOut: batchStageHistory.qtyOut,
+            rejectionReason: batchStageHistory.rejectionReason,
+            movedAt: batchStageHistory.movedAt,
+            movedBy: batchStageHistory.movedBy,
+            movedByName: users.name,
+            movedByEmail: users.email,
+            supplierName: batchStageHistory.supplierName,
+            invoiceNumber: batchStageHistory.invoiceNumber,
+            invoiceDate: batchStageHistory.invoiceDate,
+            inchargeName: batchStageHistory.inchargeName,
+            note: batchStageHistory.note,
+          })
+          .from(batchStageHistory)
+          .innerJoin(stages, eq(batchStageHistory.stageId, stages.id))
+          .innerJoin(users, eq(batchStageHistory.movedBy, users.id))
+          .where(eq(batchStageHistory.batchId, batchId))
+          .orderBy(asc(batchStageHistory.movedAt), asc(batchStageHistory.id)),
+        db
+          .select({
+            id: scrapLogs.id,
+            stageId: scrapLogs.stageId,
+            stageName: stages.name,
+            stageSequence: stages.sequence,
+            partName: scrapLogs.partName,
+            quantityProcessed: scrapLogs.quantityProcessed,
+            quantityRejected: scrapLogs.quantityRejected,
+            quantityGood: scrapLogs.quantityGood,
+            reason: scrapLogs.reason,
+            loggedAt: scrapLogs.loggedAt,
+            loggedByName: users.name,
+          })
+          .from(scrapLogs)
+          .innerJoin(stages, eq(scrapLogs.stageId, stages.id))
+          .innerJoin(users, eq(scrapLogs.loggedBy, users.id))
+          .where(eq(scrapLogs.batchId, batchId))
+          .orderBy(desc(scrapLogs.loggedAt), desc(scrapLogs.id)),
+        db
+          .select()
+          .from(stages)
+          .where(eq(stages.active, true))
+          .orderBy(asc(stages.sequence), asc(stages.id)),
+        getKnownPartNames(),
+        getMaterialStockSummary(db, batch.materialId),
+      ]);
 
     const nextStage =
       activeStages.find((s) => s.sequence > batch.stageSequence) ?? null;
@@ -1037,6 +1179,7 @@ app.get('/api/batches/:id', requireAuth, async (req: AuthRequest, res: Response)
 
     res.json({
       batch,
+      materialCurrentStock: Number(matStock.currentStock.toFixed(4)),
       history,
       scrapEntries,
       activeStages,

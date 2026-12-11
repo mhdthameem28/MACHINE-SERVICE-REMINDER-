@@ -117,6 +117,10 @@ export const SettingsPage: React.FC = () => {
 
   // Audit log state
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
+  const [auditFilter, setAuditFilter] = useState<
+    'all' | 'ADJUST_STOCK' | 'ISSUE_TO_PRODUCTION' | 'BULK_STOCK_UPDATE'
+  >('all');
+  const [auditSearch, setAuditSearch] = useState('');
 
   // Danger Zone state
   const [dangerSummary, setDangerSummary] = useState<DangerZoneSummary | null>(null);
@@ -925,48 +929,155 @@ export const SettingsPage: React.FC = () => {
       )}
 
       {/* TAB 5: AUDIT LOG */}
-      {tab === 'audit' && (
-        <div className="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-x-auto">
-          <div className="px-5 py-3.5 border-b border-slate-200">
-            <h3 className="text-sm font-semibold text-slate-900">
-              Append-Only System Audit Log
-            </h3>
+      {tab === 'audit' && (() => {
+        const formatAuditDetails = (entry: AuditEntry): string => {
+          if (!entry.details) return '—';
+          try {
+            const parsed = JSON.parse(entry.details) as Record<string, unknown>;
+            if (entry.action === 'ADJUST_STOCK') {
+              const adj = Number(parsed.adjustment ?? 0);
+              const unit = String(parsed.unit ?? '');
+              const sign = adj >= 0 ? '+' : '−';
+              return `${parsed.materialCode ?? ''} · ${parsed.previousStock ?? '?'} → ${
+                parsed.newStock ?? '?'
+              } ${unit} (${sign}${Math.abs(adj)} ${unit}) · Reason: ${
+                parsed.reason ?? '—'
+              }${parsed.note ? ` · ${parsed.note}` : ''}`;
+            }
+            if (entry.action === 'ISSUE_TO_PRODUCTION') {
+              return `${parsed.materialCode ?? ''} · ${parsed.quantityIssued ?? '?'} ${
+                parsed.unit ?? ''
+              } → ${parsed.toStage ?? 'Production'} (${parsed.batchNumber ?? parsed.batchId ?? ''}) · Part: ${
+                parsed.partName ?? '—'
+              }`;
+            }
+            if (entry.action === 'BULK_STOCK_UPDATE') {
+              const items = Array.isArray(parsed.updatedItems)
+                ? (parsed.updatedItems as {
+                    itemCode?: string;
+                    quantity?: number;
+                    newStock?: number;
+                    unit?: string;
+                  }[])
+                : [];
+              const preview = items
+                .slice(0, 3)
+                .map(
+                  (it) =>
+                    `${it.itemCode ?? ''} (${(it.quantity ?? 0) >= 0 ? '+' : ''}${
+                      it.quantity ?? 0
+                    } → ${it.newStock ?? '?'} ${it.unit ?? ''})`
+                )
+                .join(', ');
+              return `${parsed.movementType ?? 'update'}: ${parsed.updatedCount ?? 0} updated${
+                preview ? ` · ${preview}` : ''
+              }`;
+            }
+            return entry.details;
+          } catch {
+            return entry.details;
+          }
+        };
+
+        const q = auditSearch.trim().toLowerCase();
+        const visibleAuditEntries = auditEntries.filter((a) => {
+          if (auditFilter !== 'all' && a.action !== auditFilter) return false;
+          if (!q) return true;
+          return (
+            a.action.toLowerCase().includes(q) ||
+            a.userName.toLowerCase().includes(q) ||
+            a.userEmail.toLowerCase().includes(q) ||
+            a.entityId.toLowerCase().includes(q) ||
+            (a.details ?? '').toLowerCase().includes(q)
+          );
+        });
+
+        return (
+          <div className="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Append-Only System Audit Log
+              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={auditFilter}
+                  onChange={(e) =>
+                    setAuditFilter(
+                      e.target.value as
+                        | 'all'
+                        | 'ADJUST_STOCK'
+                        | 'ISSUE_TO_PRODUCTION'
+                        | 'BULK_STOCK_UPDATE'
+                    )
+                  }
+                  aria-label="Filter audit events"
+                  className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+                >
+                  <option value="all">All Events</option>
+                  <option value="ADJUST_STOCK">Stock Adjustments</option>
+                  <option value="ISSUE_TO_PRODUCTION">Production Issues</option>
+                  <option value="BULK_STOCK_UPDATE">Bulk Stock Updates</option>
+                </select>
+                <input
+                  type="text"
+                  value={auditSearch}
+                  onChange={(e) => setAuditSearch(e.target.value)}
+                  placeholder="Search audit details..."
+                  className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-800 w-48 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+                />
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                    <th className="px-4 py-3">Timestamp (UTC)</th>
+                    <th className="px-4 py-3">User</th>
+                    <th className="px-4 py-3">Action</th>
+                    <th className="px-4 py-3">Entity</th>
+                    <th className="px-4 py-3">Entity ID</th>
+                    <th className="px-4 py-3">Details</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 text-xs">
+                  {visibleAuditEntries.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                        No audit entries match the current filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    visibleAuditEntries.map((a) => (
+                      <tr key={a.id} className="border-b border-slate-200 hover:bg-slate-50 transition-colors">
+                        <td className="px-4 py-3 tabular-nums text-slate-600 whitespace-nowrap">
+                          {formatDateTime(a.timestamp)}
+                        </td>
+                        <td className="px-4 py-3 text-slate-900">
+                          <div>{a.userName}</div>
+                          <div className="text-slate-500">{a.userEmail}</div>
+                        </td>
+                        <td className="px-4 py-3 font-semibold text-slate-900 whitespace-nowrap">
+                          {a.action}
+                        </td>
+                        <td className="px-4 py-3 text-slate-600 whitespace-nowrap">{a.entity}</td>
+                        <td className="px-4 py-3 font-mono text-slate-800 whitespace-nowrap">
+                          {a.entityId}
+                        </td>
+                        <td
+                          className="px-4 py-3 text-slate-600 max-w-md truncate"
+                          title={formatAuditDetails(a)}
+                        >
+                          {formatAuditDetails(a)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                <th className="px-4 py-3">Timestamp (UTC)</th>
-                <th className="px-4 py-3">User</th>
-                <th className="px-4 py-3">Action</th>
-                <th className="px-4 py-3">Entity</th>
-                <th className="px-4 py-3">Entity ID</th>
-                <th className="px-4 py-3">Details</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200 text-xs">
-              {auditEntries.map((a) => (
-                <tr key={a.id} className="border-b border-slate-200 hover:bg-slate-50 transition-colors">
-                  <td className="px-4 py-3 tabular-nums text-slate-600 whitespace-nowrap">
-                    {formatDateTime(a.timestamp)}
-                  </td>
-                  <td className="px-4 py-3 text-slate-900">
-                    <div>{a.userName}</div>
-                    <div className="text-slate-500">{a.userEmail}</div>
-                  </td>
-                  <td className="px-4 py-3 font-semibold text-slate-900">
-                    {a.action}
-                  </td>
-                  <td className="px-4 py-3 text-slate-600">{a.entity}</td>
-                  <td className="px-4 py-3 text-slate-800">{a.entityId}</td>
-                  <td className="px-4 py-3 text-slate-500 max-w-xs truncate">
-                    {a.details || '—'}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+        );
+      })()}
 
       {/* TAB 7: DANGER ZONE */}
       {tab === 'danger' && (

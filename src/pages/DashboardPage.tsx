@@ -278,15 +278,28 @@ const StockHealthTooltip: React.FC<StockHealthTooltipProps> = ({ active, payload
 };
 
 function formatStageStockSubtext(stage: StageDistributionRow | undefined, isRawStage: boolean): string {
-  if (!stage || stage.batchCount === 0) {
+  if (!stage) {
     return '0 batches currently queued';
   }
-  if (!isRawStage && (stage.totalPieces ?? 0) > 0) {
+  const units = stage.unitTotals ?? [];
+  if (isRawStage) {
+    if (units.length > 0) {
+      const formatted = units
+        .slice(0, 2)
+        .map((u) => `${formatNumber(u.total)} ${u.unit}`)
+        .join(' · ');
+      return units.length > 2 ? `${formatted} +${units.length - 2} more` : formatted;
+    }
+    return `${formatNumber(stage.totalRawQuantity ?? 0)} raw stock in store`;
+  }
+  if (stage.batchCount === 0) {
+    return '0 batches currently queued';
+  }
+  if ((stage.totalPieces ?? 0) > 0) {
     return `${formatNumber(stage.totalPieces ?? 0)} pcs across ${stage.batchCount} ${
       stage.batchCount === 1 ? 'batch' : 'batches'
     }`;
   }
-  const units = stage.unitTotals ?? [];
   if (units.length > 0) {
     const formatted = units
       .slice(0, 2)

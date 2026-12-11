@@ -209,6 +209,129 @@ export async function getAllMaterialsWithStock(includeInactive = false) {
   }
 }
 
+export function isLegacyAdjustmentOnlyBatchSql(
+  batchIdCol: typeof batches.id | any = batches.id,
+  noteCol: typeof batches.note | any = batches.note
+) {
+  return sql`(
+    (
+      EXISTS (
+        SELECT 1 FROM stock_movements sm
+        WHERE sm.batch_id = ${batchIdCol}
+          AND sm.type = 'adjustment'
+          AND sm.quantity > 0
+      )
+      OR COALESCE(${noteCol}, '') LIKE 'Stock Adjustment (+%'
+      OR COALESCE(${noteCol}, '') LIKE 'Bulk Adjustment (+%'
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM stock_movements sm
+      WHERE sm.batch_id = ${batchIdCol}
+        AND sm.type = 'receipt'
+    )
+  )`;
+}
+
+async function getOpenStage1ReceiptLots(
+  tx: DbExecutor,
+  materialId: number,
+  stage1Id: number
+) {
+  return tx
+    .select()
+    .from(batches)
+    .where(
+      and(
+        eq(batches.materialId, materialId),
+        eq(batches.currentStageId, stage1Id),
+        gt(batches.quantity, 0),
+        sql`NOT (${isLegacyAdjustmentOnlyBatchSql(batches.id, batches.note)})`
+      )
+    )
+    .orderBy(asc(batches.createdAt), asc(batches.id))
+    .for('update');
+}
+
+export async function getStockAdjustmentHistory(params?: {
+  materialId?: number;
+  limit?: number;
+}) {
+  const signedExpr = sql`CASE WHEN ${stockMovements.type} = 'receipt' THEN ${stockMovements.quantity} WHEN ${stockMovements.type} = 'issue' THEN -${stockMovements.quantity} WHEN ${stockMovements.type} = 'adjustment' THEN ${stockMovements.quantity} ELSE 0 END`;
+
+  const running = db
+    .select({
+      id: stockMovements.id,
+      materialId: stockMovements.materialId,
+      type: stockMovements.type,
+      quantity: stockMovements.quantity,
+      unit: stockMovements.unit,
+      reason: stockMovements.reason,
+      note: stockMovements.note,
+      movementDate: stockMovements.movementDate,
+      createdAt: stockMovements.createdAt,
+      userId: stockMovements.userId,
+      runningAfter: sql<number>`SUM(${signedExpr}) OVER (PARTITION BY ${stockMovements.materialId} ORDER BY ${stockMovements.movementDate} ASC, ${stockMovements.id} ASC)::double precision`.as(
+        'running_after'
+      ),
+    })
+    .from(stockMovements)
+    .as('running');
+
+  const conditions = [eq(running.type, 'adjustment')];
+  if (params?.materialId) {
+    conditions.push(eq(running.materialId, params.materialId));
+  }
+
+  const limit = Math.min(Math.max(params?.limit ?? 100, 1), 500);
+
+  const rows = await db
+    .select({
+      id: running.id,
+      materialId: running.materialId,
+      materialCode: materials.code,
+      materialName: materials.name,
+      unit: sql<string>`COALESCE(${running.unit}, ${materials.unit})`,
+      quantity: running.quantity,
+      newStock: running.runningAfter,
+      reason: running.reason,
+      note: running.note,
+      movementDate: running.movementDate,
+      createdAt: running.createdAt,
+      userId: running.userId,
+      userName: users.name,
+      userEmail: users.email,
+    })
+    .from(running)
+    .innerJoin(materials, eq(running.materialId, materials.id))
+    .innerJoin(users, eq(running.userId, users.id))
+    .where(and(...conditions))
+    .orderBy(desc(running.movementDate), desc(running.id))
+    .limit(limit);
+
+  return rows.map((r) => {
+    const newStock = Number(r.newStock.toFixed(4));
+    const quantity = Number(r.quantity.toFixed(4));
+    const previousStock = Number((newStock - quantity).toFixed(4));
+    return {
+      id: r.id,
+      materialId: r.materialId,
+      materialCode: r.materialCode,
+      materialName: r.materialName,
+      unit: r.unit,
+      previousStock,
+      quantity,
+      newStock,
+      reason: r.reason ?? 'Stock Adjustment',
+      note: r.note ?? null,
+      movementDate: r.movementDate,
+      createdAt: r.createdAt,
+      userId: r.userId,
+      userName: r.userName,
+      userEmail: r.userEmail,
+    };
+  });
+}
+
 async function evaluateReorderAlert(
   tx: DbExecutor,
   materialId: number,
@@ -834,74 +957,38 @@ export async function adjustStock(params: {
       const stage1 = activeStages[0] ?? null;
 
       const ledger = await getMaterialStockSummary(tx, material.id);
-      const projected = Number((ledger.currentStock + params.quantity).toFixed(4));
+      const previousStock = Number(ledger.currentStock.toFixed(4));
+      const projected = Number((previousStock + params.quantity).toFixed(4));
       if (projected < 0) {
         throw new DomainError(
-          `Adjustment would result in negative stock (${projected} ${material.unit}). Current stock is ${ledger.currentStock} ${material.unit}.`
+          `Adjustment would result in negative stock (${projected} ${material.unit}). Current stock is ${previousStock} ${material.unit}.`
         );
       }
 
       const now = new Date();
-      let linkedBatchId: string | null = null;
+      const fifoLotsTrimmed: {
+        batchId: string;
+        batchNumber: string;
+        deductedQty: number;
+        remainingQty: number;
+      }[] = [];
 
-      if (params.quantity > 0) {
-        if (!stage1) {
-          throw new DomainError(
-            'Cannot add raw material stock adjustment because no active Stage 01 is configured.'
-          );
-        }
-        const adjQty = Number(params.quantity.toFixed(4));
-        linkedBatchId = await generateNextBatchId(tx, now);
-        const adjBatchNote = `Stock Adjustment (+${adjQty} ${material.unit}): ${trimmedReason}${
-          trimmedNote ? ` · ${trimmedNote}` : ''
-        }`;
+      // Product-level adjustments NEVER create adjustment batches.
+      // Negative adjustments consume the unallocated positive adjustment buffer first (L - R),
+      // then trim open Stage 01 receipt lots FIFO so open receipt total R never exceeds L.
+      if (params.quantity < 0 && stage1) {
+        const openLots = await getOpenStage1ReceiptLots(tx, material.id, stage1.id);
+        const openReceiptTotal = Number(
+          openLots.reduce((sum, lot) => sum + lot.quantity, 0).toFixed(4)
+        );
+        let fifoTrimNeeded = Number(
+          Math.max(0, openReceiptTotal - projected).toFixed(4)
+        );
 
-        await tx.insert(batches).values({
-          id: linkedBatchId,
-          batchNumber: linkedBatchId,
-          materialId: material.id,
-          currentStageId: stage1.id,
-          quantity: adjQty,
-          unit: material.unit,
-          partName: null,
-          piecesQuantity: null,
-          note: adjBatchNote,
-          createdAt: now,
-          createdBy: params.userId,
-        });
-
-        await tx.insert(batchStageHistory).values({
-          batchId: linkedBatchId,
-          batchNumber: linkedBatchId,
-          stageId: stage1.id,
-          qtyIn: null,
-          qtyRejected: 0,
-          qtyOut: null,
-          rejectionReason: null,
-          movedAt: now,
-          movedBy: params.userId,
-          note: adjBatchNote,
-        });
-      } else if (stage1) {
-        const stage1Batches = await tx
-          .select()
-          .from(batches)
-          .where(
-            and(
-              eq(batches.materialId, material.id),
-              eq(batches.currentStageId, stage1.id),
-              gt(batches.quantity, 0)
-            )
-          )
-          .orderBy(asc(batches.createdAt), asc(batches.id))
-          .for('update');
-
-        let remainingToDeduct = Number(Math.abs(params.quantity).toFixed(4));
-        for (const sb of stage1Batches) {
-          if (remainingToDeduct <= 1e-6) break;
-          const take = Number(Math.min(sb.quantity, remainingToDeduct).toFixed(4));
+        for (const sb of openLots) {
+          if (fifoTrimNeeded <= 1e-6) break;
+          const take = Number(Math.min(sb.quantity, fifoTrimNeeded).toFixed(4));
           if (take <= 0) continue;
-          if (!linkedBatchId) linkedBatchId = sb.id;
 
           const newBatchQty = Number(Math.max(0, sb.quantity - take).toFixed(4));
           await tx
@@ -919,10 +1006,16 @@ export async function adjustStock(params: {
             rejectionReason: null,
             movedAt: now,
             movedBy: params.userId,
-            note: `Stock Adjustment (-${take} ${material.unit}): ${trimmedReason} · Stage 01 balance ${sb.quantity} → ${newBatchQty} ${material.unit}`,
+            note: `Stock Adjustment (−${take} ${material.unit}): ${trimmedReason} · Open receipt balance ${sb.quantity} → ${newBatchQty} ${material.unit}`,
           });
 
-          remainingToDeduct = Number(Math.max(0, remainingToDeduct - take).toFixed(4));
+          fifoLotsTrimmed.push({
+            batchId: sb.id,
+            batchNumber: sb.batchNumber?.trim() || sb.id,
+            deductedQty: take,
+            remainingQty: newBatchQty,
+          });
+          fifoTrimNeeded = Number(Math.max(0, fifoTrimNeeded - take).toFixed(4));
         }
       }
 
@@ -933,7 +1026,7 @@ export async function adjustStock(params: {
           type: 'adjustment',
           quantity: params.quantity,
           unit: material.unit,
-          batchId: linkedBatchId,
+          batchId: null,
           isOpening: false,
           reason: trimmedReason,
           movementDate: params.movementDate,
@@ -949,12 +1042,19 @@ export async function adjustStock(params: {
         entity: 'stock_movement',
         entityId: String(movement.id),
         details: JSON.stringify({
+          materialId: material.id,
           materialCode: material.code,
-          batchId: linkedBatchId,
-          previousStock: ledger.currentStock,
+          materialName: material.name,
+          productLevel: true,
+          batchId: null,
+          previousStock,
           adjustment: params.quantity,
           newStock: projected,
+          unit: material.unit,
           reason: trimmedReason,
+          note: trimmedNote,
+          movementDate: params.movementDate.toISOString(),
+          ...(fifoLotsTrimmed.length > 0 ? { fifoLotsTrimmed } : {}),
         }),
         timestamp: now,
       });
@@ -963,15 +1063,15 @@ export async function adjustStock(params: {
 
       await finalizeIdempotencyKey(tx, idempotencyRecordId, {
         movementId: movement.id,
-        batchId: linkedBatchId,
+        batchId: null,
         currentStock: reorderOutcome.currentStock,
       });
 
       return {
         movement,
-        batchId: linkedBatchId,
+        batchId: null,
         material,
-        previousStock: ledger.currentStock,
+        previousStock,
         currentStock: reorderOutcome.currentStock,
         reorderAlertTriggered: reorderOutcome.alertTriggered,
         emailQueuedForDispatch: reorderOutcome.emailQueuedForDispatch,
@@ -1003,6 +1103,481 @@ export async function adjustStock(params: {
     if (error instanceof DomainError) throw error;
     console.error('Database transaction failed in adjustStock:', error);
     throw new Error('Failed to record stock adjustment.', { cause: error });
+  }
+}
+
+export async function issueMaterialToProduction(params: {
+  materialId: number;
+  quantityIssued: number;
+  unit?: string;
+  partName: string;
+  batchNumber?: string;
+  supplierName?: string;
+  invoiceNumber?: string;
+  invoiceDate?: string;
+  movementDate?: Date;
+  note?: string;
+  userId: number;
+  idempotencyKey?: string;
+}) {
+  if (!Number.isFinite(params.quantityIssued) || params.quantityIssued <= 0) {
+    throw new DomainError('Quantity to issue must be greater than zero.');
+  }
+
+  let requestedUnit: string | undefined;
+  if (params.unit !== undefined && params.unit !== null && String(params.unit).trim() !== '') {
+    const normalized = normalizeReceiveUnit(params.unit);
+    if (!normalized) {
+      throw new DomainError(
+        'Invalid unit selected. Allowed units: kg, sheets, rods, pcs, liters, meters, qty.'
+      );
+    }
+    requestedUnit = normalized;
+  }
+
+  const trimmedPartName = params.partName?.trim() || '';
+  if (!trimmedPartName) {
+    throw new DomainError('Part Name is required when issuing material to Laser Cutting.');
+  }
+
+  const requestedBatchNumber = params.batchNumber?.trim() || '';
+  if (requestedBatchNumber.length > 100) {
+    throw new DomainError('Batch number must be 100 characters or fewer.');
+  }
+
+  const customNote = params.note?.trim() || null;
+  const effectiveMovementDate = params.movementDate ?? new Date();
+
+  try {
+    const result = await db.transaction(async (tx) => {
+      const idempotencyRecordId = await claimIdempotencyKey(
+        tx,
+        'stock_issue',
+        params.userId,
+        params.idempotencyKey,
+        hashIdempotencyPayload({
+          materialId: params.materialId,
+          quantityIssued: params.quantityIssued,
+          unit: requestedUnit ?? null,
+          partName: trimmedPartName,
+          batchNumber: requestedBatchNumber || null,
+          supplierName: params.supplierName?.trim() || null,
+          invoiceNumber: params.invoiceNumber?.trim() || null,
+          invoiceDate: params.invoiceDate?.trim() || null,
+          movementDate: effectiveMovementDate.toISOString(),
+          note: customNote,
+        })
+      );
+
+      // Lock target material row so ledger checks, FIFO allocation, issue insert & reorder check serialize
+      const matRows = await tx
+        .select()
+        .from(materials)
+        .where(eq(materials.id, params.materialId))
+        .for('update')
+        .limit(1);
+      const material = matRows[0];
+      if (!material || !material.active) {
+        throw new DomainError('Selected material is inactive or does not exist.', 404);
+      }
+
+      const unitResolution = resolveCanonicalUnit(
+        requestedUnit,
+        material.unit,
+        `${material.code} (${material.name})`
+      );
+      if (!unitResolution.ok) {
+        throw new DomainError(unitResolution.error, 400);
+      }
+      const effectiveUnit = unitResolution.unit;
+
+      const activeStages = await tx
+        .select()
+        .from(stages)
+        .where(eq(stages.active, true))
+        .orderBy(asc(stages.sequence), asc(stages.id));
+
+      if (activeStages.length < 2) {
+        throw new DomainError(
+          'Cannot issue material to production because fewer than two active stages exist.'
+        );
+      }
+
+      const stage1 = activeStages[0];
+      const stage2 = activeStages[1];
+
+      if (requestedBatchNumber) {
+        await assertBatchNumberUnique(tx, requestedBatchNumber);
+      } else if (!params.idempotencyKey?.trim()) {
+        // Fallback guard against rapid double-POSTs without Idempotency-Key
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${`issue_dup:${params.userId}:${material.id}`}))`
+        );
+        const recentCutoff = new Date(Date.now() - 3000);
+        const recentDuplicates = await tx
+          .select({ id: batches.id })
+          .from(stockMovements)
+          .innerJoin(batches, eq(stockMovements.batchId, batches.id))
+          .where(
+            and(
+              eq(stockMovements.materialId, material.id),
+              eq(stockMovements.type, 'issue'),
+              eq(stockMovements.userId, params.userId),
+              eq(stockMovements.quantity, Number(params.quantityIssued.toFixed(4))),
+              sql`${batches.partName} IS NOT DISTINCT FROM ${trimmedPartName}`,
+              sql`${stockMovements.createdAt} >= ${recentCutoff}`
+            )
+          )
+          .limit(1);
+        if (recentDuplicates.length > 0) {
+          throw new DomainError(
+            `Duplicate production issue prevented. An identical issue (${recentDuplicates[0].id}) was just recorded.`,
+            409
+          );
+        }
+      }
+
+      const ledger = await getMaterialStockSummary(tx, material.id);
+      const availableStock = Number(ledger.currentStock.toFixed(4));
+      const requestedIssueQty = Number(params.quantityIssued.toFixed(4));
+
+      if (requestedIssueQty > availableStock + 1e-6) {
+        throw new DomainError(
+          `Insufficient available stock for ${material.code}. Requested ${requestedIssueQty} ${effectiveUnit}, but only ${availableStock} ${effectiveUnit} is available.`
+        );
+      }
+
+      const actualIssued = Math.min(requestedIssueQty, availableStock);
+      const now = new Date();
+      const newBatchId = await generateNextBatchId(tx, now);
+      const effectiveBatchNumber = requestedBatchNumber || newBatchId;
+
+      // Step 1: Consume open Stage 01 receipt lots oldest-first (FIFO) without creating extra ledger rows
+      const openLots = await getOpenStage1ReceiptLots(tx, material.id, stage1.id);
+      const fifoAllocations: {
+        batchId: string;
+        batchNumber: string;
+        allocatedQty: number;
+        remainingAfter: number;
+        supplierName: string | null;
+        invoiceNumber: string | null;
+        invoiceDate: string | null;
+      }[] = [];
+
+      let remainingToAllocate = actualIssued;
+      for (const lot of openLots) {
+        if (remainingToAllocate <= 1e-6) break;
+        const take = Number(Math.min(lot.quantity, remainingToAllocate).toFixed(4));
+        if (take <= 0) continue;
+
+        const newLotQty = Number(Math.max(0, lot.quantity - take).toFixed(4));
+        await tx
+          .update(batches)
+          .set({ quantity: newLotQty })
+          .where(eq(batches.id, lot.id));
+
+        const lotLabel = lot.batchNumber?.trim() || lot.id;
+        await tx.insert(batchStageHistory).values({
+          batchId: lot.id,
+          batchNumber: lotLabel,
+          stageId: stage1.id,
+          qtyIn: null,
+          qtyRejected: 0,
+          qtyOut: null,
+          rejectionReason: null,
+          movedAt: now,
+          movedBy: params.userId,
+          note: `Allocated ${take} ${effectiveUnit} FIFO to ${stage2.name} (${effectiveBatchNumber}) · Open receipt balance ${lot.quantity} → ${newLotQty} ${effectiveUnit}`,
+        });
+
+        fifoAllocations.push({
+          batchId: lot.id,
+          batchNumber: lotLabel,
+          allocatedQty: take,
+          remainingAfter: newLotQty,
+          supplierName: lot.supplierName ?? null,
+          invoiceNumber: lot.invoiceNumber ?? null,
+          invoiceDate: lot.invoiceDate ?? null,
+        });
+
+        remainingToAllocate = Number(
+          Math.max(0, remainingToAllocate - take).toFixed(4)
+        );
+      }
+
+      // Step 2: Any remainder beyond open receipt lots draws from the product-level adjustment pool
+      const adjustmentPoolUsed =
+        remainingToAllocate > 1e-6 ? Number(remainingToAllocate.toFixed(4)) : 0;
+
+      let adjustmentSources: {
+        movementId: number;
+        quantity: number;
+        reason: string;
+        movementDate: string;
+      }[] = [];
+
+      if (adjustmentPoolUsed > 0) {
+        const recentPositiveAdjustments = await tx
+          .select({
+            id: stockMovements.id,
+            quantity: stockMovements.quantity,
+            reason: stockMovements.reason,
+            movementDate: stockMovements.movementDate,
+          })
+          .from(stockMovements)
+          .where(
+            and(
+              eq(stockMovements.materialId, material.id),
+              eq(stockMovements.type, 'adjustment'),
+              gt(stockMovements.quantity, 0)
+            )
+          )
+          .orderBy(desc(stockMovements.movementDate), desc(stockMovements.id))
+          .limit(5);
+
+        adjustmentSources = recentPositiveAdjustments.map((adj) => ({
+          movementId: adj.id,
+          quantity: Number(adj.quantity.toFixed(4)),
+          reason: adj.reason || 'Stock Adjustment',
+          movementDate: new Date(adj.movementDate).toISOString().slice(0, 10),
+        }));
+      }
+
+      // Carry forward supplier / invoice provenance from FIFO lots unless explicitly provided
+      const lotSuppliers = Array.from(
+        new Set(
+          fifoAllocations
+            .map((a) => a.supplierName?.trim())
+            .filter((v): v is string => Boolean(v))
+        )
+      );
+      const lotInvoices = Array.from(
+        new Set(
+          fifoAllocations
+            .map((a) => a.invoiceNumber?.trim())
+            .filter((v): v is string => Boolean(v))
+        )
+      );
+      const lotInvoiceDates = Array.from(
+        new Set(
+          fifoAllocations
+            .map((a) => a.invoiceDate?.trim())
+            .filter((v): v is string => Boolean(v))
+        )
+      );
+
+      const effectiveSupplierName =
+        params.supplierName?.trim() ||
+        (lotSuppliers.length > 0 ? lotSuppliers.join(', ') : null);
+      const effectiveInvoiceNumber =
+        params.invoiceNumber?.trim() ||
+        (lotInvoices.length > 0 ? lotInvoices.join(', ') : null);
+      const effectiveInvoiceDate =
+        params.invoiceDate?.trim() ||
+        (lotInvoiceDates.length === 1 ? lotInvoiceDates[0] : null);
+
+      const sourceParts: string[] = fifoAllocations.map(
+        (a) => `${a.allocatedQty} ${effectiveUnit} from ${a.batchNumber}`
+      );
+      if (adjustmentPoolUsed > 0) {
+        const adjRefs =
+          adjustmentSources.length > 0
+            ? ` (${adjustmentSources
+                .slice(0, 2)
+                .map((s) => `Adj #${s.movementId}: ${s.reason}`)
+                .join('; ')})`
+            : '';
+        sourceParts.push(
+          `${adjustmentPoolUsed} ${effectiveUnit} from Product Adjustment Pool${adjRefs}`
+        );
+      }
+      const sourceSummary =
+        sourceParts.length > 0
+          ? sourceParts.join(' + ')
+          : `${actualIssued} ${effectiveUnit} from Product Stock`;
+
+      const stage2BatchNote = customNote
+        ? `${customNote} · Sources: ${sourceSummary}`
+        : `Issued from product stock (${sourceSummary})`;
+
+      const [createdBatch] = await tx
+        .insert(batches)
+        .values({
+          id: newBatchId,
+          batchNumber: effectiveBatchNumber,
+          materialId: material.id,
+          currentStageId: stage2.id,
+          quantity: actualIssued,
+          unit: effectiveUnit,
+          partName: trimmedPartName,
+          piecesQuantity: null,
+          supplierName: effectiveSupplierName,
+          invoiceNumber: effectiveInvoiceNumber,
+          invoiceDate: effectiveInvoiceDate,
+          note: stage2BatchNote,
+          createdAt: now,
+          createdBy: params.userId,
+        })
+        .returning();
+
+      await tx.insert(batchStageHistory).values({
+        batchId: newBatchId,
+        batchNumber: effectiveBatchNumber,
+        stageId: stage1.id,
+        qtyIn: null,
+        qtyRejected: 0,
+        qtyOut: null,
+        rejectionReason: null,
+        movedAt: now,
+        movedBy: params.userId,
+        supplierName: effectiveSupplierName,
+        invoiceNumber: effectiveInvoiceNumber,
+        invoiceDate: effectiveInvoiceDate,
+        note: `Pooled raw material source allocation: ${sourceSummary}`,
+      });
+
+      await tx.insert(batchStageHistory).values({
+        batchId: newBatchId,
+        batchNumber: effectiveBatchNumber,
+        stageId: stage2.id,
+        qtyIn: actualIssued,
+        qtyRejected: 0,
+        qtyOut: null,
+        rejectionReason: null,
+        movedAt: now,
+        movedBy: params.userId,
+        supplierName: effectiveSupplierName,
+        invoiceNumber: effectiveInvoiceNumber,
+        invoiceDate: effectiveInvoiceDate,
+        note: `Issued ${actualIssued} ${effectiveUnit} to ${stage2.name} · Part: ${trimmedPartName} · Sources: ${sourceSummary}${
+          customNote ? ` · ${customNote}` : ''
+        }`,
+      });
+
+      // Insert ONE ledger issue row for actualIssued
+      const [issueMovement] = await tx
+        .insert(stockMovements)
+        .values({
+          materialId: material.id,
+          type: 'issue',
+          quantity: actualIssued,
+          unit: effectiveUnit,
+          batchId: newBatchId,
+          isOpening: false,
+          reason: `Issued to ${stage2.name}`,
+          movementDate: effectiveMovementDate,
+          createdAt: now,
+          userId: params.userId,
+          note: `Issued ${actualIssued} ${effectiveUnit} (${trimmedPartName}) · Sources: ${sourceSummary}`,
+        })
+        .returning();
+
+      const reorderOutcome = await evaluateReorderAlert(
+        tx,
+        material.id,
+        params.userId
+      );
+
+      await tx.insert(auditLog).values({
+        userId: params.userId,
+        action: 'ISSUE_TO_PRODUCTION',
+        entity: 'batch',
+        entityId: newBatchId,
+        details: JSON.stringify({
+          movementId: issueMovement.id,
+          materialId: material.id,
+          materialCode: material.code,
+          materialName: material.name,
+          batchId: newBatchId,
+          batchNumber: effectiveBatchNumber,
+          toStage: stage2.name,
+          partName: trimmedPartName,
+          previousStock: availableStock,
+          quantityIssued: actualIssued,
+          newStock: reorderOutcome.currentStock,
+          unit: effectiveUnit,
+          fifoAllocations,
+          adjustmentPoolUsed,
+          adjustmentSources,
+          supplierName: effectiveSupplierName,
+          invoiceNumber: effectiveInvoiceNumber,
+          invoiceDate: effectiveInvoiceDate,
+        }),
+        timestamp: now,
+      });
+
+      const targetUsers = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(
+          and(eq(users.active, true), inArray(users.role, ['admin', 'operator']))
+        );
+
+      if (targetUsers.length > 0) {
+        await tx.insert(notifications).values(
+          targetUsers.map((u) => ({
+            userId: u.id,
+            type: 'stage_advanced',
+            title: `Issued to ${stage2.name}: ${effectiveBatchNumber}`,
+            message: `${actualIssued} ${effectiveUnit} of ${material.name} (${material.code}) issued to ${stage2.name} for ${trimmedPartName}. Remaining stock: ${reorderOutcome.currentStock} ${effectiveUnit}.`,
+            entityType: 'batch',
+            entityId: newBatchId,
+            emailSent: false,
+            emailRecipientsCount: 0,
+            isRead: false,
+          }))
+        );
+      }
+
+      await finalizeIdempotencyKey(tx, idempotencyRecordId, {
+        batchId: newBatchId,
+        batchNumber: effectiveBatchNumber,
+        quantityIssued: actualIssued,
+        currentStock: reorderOutcome.currentStock,
+      });
+
+      return {
+        batch: createdBatch,
+        material,
+        toStage: stage2,
+        previousStock: availableStock,
+        quantityIssued: actualIssued,
+        currentStock: reorderOutcome.currentStock,
+        unit: effectiveUnit,
+        fifoAllocations,
+        adjustmentPoolUsed,
+        adjustmentSources,
+        sourceSummary,
+        reorderAlertTriggered: reorderOutcome.alertTriggered,
+        emailQueuedForDispatch: reorderOutcome.emailQueuedForDispatch,
+      };
+    });
+
+    if (result.emailQueuedForDispatch) {
+      const emailResult = await sendAlertEmail(
+        result.emailQueuedForDispatch.recipients,
+        result.emailQueuedForDispatch.subject,
+        result.emailQueuedForDispatch.body
+      );
+      if (emailResult.sent) {
+        await db
+          .update(notifications)
+          .set({ emailSent: true })
+          .where(
+            and(
+              eq(notifications.entityType, 'material'),
+              eq(notifications.entityId, String(result.material.id)),
+              eq(notifications.type, 'reorder_alert')
+            )
+          );
+      }
+    }
+
+    return result;
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database transaction failed in issueMaterialToProduction:', error);
+    throw new Error('Failed to issue material to production.', { cause: error });
   }
 }
 
@@ -1133,6 +1708,23 @@ export async function advanceBatch(params: {
       }
 
       if (isTransitionFromRawToCutting) {
+        const legacyAdjCheck = await tx
+          .select({ id: batches.id })
+          .from(batches)
+          .where(
+            and(
+              eq(batches.id, batch.id),
+              isLegacyAdjustmentOnlyBatchSql(batches.id, batches.note)
+            )
+          )
+          .limit(1);
+        if (legacyAdjCheck.length > 0) {
+          throw new DomainError(
+            'Legacy Stage 01 adjustment entries are now pooled at the product level. Please use "Issue to Laser Cutting" on the Batches page to issue available stock.',
+            409
+          );
+        }
+
         const trimmedPartName = params.partName?.trim() || '';
         if (!trimmedPartName) {
           throw new DomainError(
@@ -2640,64 +3232,26 @@ export async function bulkUpdateStockFromUpload(params: {
             note: rowNote,
           });
         } else if (params.movementType === 'adjustment') {
-          if (qty > 0) {
-            if (!stage1) {
-              throw new DomainError(
-                'Cannot create adjustment batch for Raw Materials because no active production stage is configured.'
-              );
-            }
-            const adjQty = Number(qty.toFixed(4));
-            linkedBatchId = `${batchPrefix}${String(nextBatchSeq).padStart(4, '0')}`;
-            nextBatchSeq += 1;
-            createdBatchesCount += 1;
-            const adjNote = `Bulk Adjustment (+${adjQty} ${effectiveUnit}): ${rowNote}`;
+          // Product-level bulk adjustments NEVER create Stage 01 adjustment batches.
+          // Negative bulk adjustments absorb unallocated adjustment stock first, then trim open Stage 01 receipt lots FIFO.
+          if (qty < 0 && stage1) {
+            const projected = Number((summary.currentStock + qty).toFixed(4));
+            const openLots = await getOpenStage1ReceiptLots(
+              tx,
+              matchedMaterial.id,
+              stage1.id
+            );
+            const openReceiptTotal = Number(
+              openLots.reduce((sum, lot) => sum + lot.quantity, 0).toFixed(4)
+            );
+            let fifoTrimNeeded = Number(
+              Math.max(0, openReceiptTotal - projected).toFixed(4)
+            );
 
-            await tx.insert(batches).values({
-              id: linkedBatchId,
-              batchNumber: linkedBatchId,
-              materialId: matchedMaterial.id,
-              currentStageId: stage1.id,
-              quantity: adjQty,
-              unit: effectiveUnit,
-              partName: null,
-              piecesQuantity: null,
-              note: adjNote,
-              createdAt: now,
-              createdBy: params.userId,
-            });
-
-            await tx.insert(batchStageHistory).values({
-              batchId: linkedBatchId,
-              batchNumber: linkedBatchId,
-              stageId: stage1.id,
-              qtyIn: null,
-              qtyRejected: 0,
-              qtyOut: null,
-              rejectionReason: null,
-              movedAt: now,
-              movedBy: params.userId,
-              note: adjNote,
-            });
-          } else if (stage1) {
-            const stage1Batches = await tx
-              .select()
-              .from(batches)
-              .where(
-                and(
-                  eq(batches.materialId, matchedMaterial.id),
-                  eq(batches.currentStageId, stage1.id),
-                  gt(batches.quantity, 0)
-                )
-              )
-              .orderBy(asc(batches.createdAt), asc(batches.id))
-              .for('update');
-
-            let remainingToDeduct = Number(Math.abs(qty).toFixed(4));
-            for (const sb of stage1Batches) {
-              if (remainingToDeduct <= 1e-6) break;
-              const take = Number(Math.min(sb.quantity, remainingToDeduct).toFixed(4));
+            for (const sb of openLots) {
+              if (fifoTrimNeeded <= 1e-6) break;
+              const take = Number(Math.min(sb.quantity, fifoTrimNeeded).toFixed(4));
               if (take <= 0) continue;
-              if (!linkedBatchId) linkedBatchId = sb.id;
 
               const newBatchQty = Number(Math.max(0, sb.quantity - take).toFixed(4));
               await tx
@@ -2715,11 +3269,11 @@ export async function bulkUpdateStockFromUpload(params: {
                 rejectionReason: null,
                 movedAt: now,
                 movedBy: params.userId,
-                note: `Bulk Adjustment (-${take} ${effectiveUnit}): ${rowNote} · Stage 01 balance ${sb.quantity} → ${newBatchQty} ${effectiveUnit}`,
+                note: `Bulk Adjustment (−${take} ${effectiveUnit}): ${rowNote} · Open receipt balance ${sb.quantity} → ${newBatchQty} ${effectiveUnit}`,
               });
 
-              remainingToDeduct = Number(
-                Math.max(0, remainingToDeduct - take).toFixed(4)
+              fifoTrimNeeded = Number(
+                Math.max(0, fifoTrimNeeded - take).toFixed(4)
               );
             }
           }
@@ -2863,7 +3417,17 @@ export async function bulkUpdateStockFromUpload(params: {
         createdBatchesCount,
         skippedCount: skippedRows.length,
         skippedCodes: skippedRows.map((s) => s.itemCode),
-        note: 'Bulk Stock Update Upload',
+        updatedItems: updatedItems.slice(0, 50).map((it) => ({
+          itemCode: it.itemCode,
+          entityType: it.entityType,
+          quantity: it.quantity,
+          newStock: it.newStock,
+          unit: it.unit,
+        })),
+        note:
+          params.movementType === 'adjustment'
+            ? 'Bulk Product-Level Stock Adjustment'
+            : 'Bulk Stock Receipt Upload',
       }),
       timestamp: now,
     });
