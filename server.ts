@@ -83,26 +83,18 @@ const BASE_CSP_DIRECTIVES = [
 ];
 
 const STRICT_CSP = [...BASE_CSP_DIRECTIVES, "frame-ancestors 'none'"].join('; ');
-const PREVIEW_CSP = [
-  ...BASE_CSP_DIRECTIVES,
-  "frame-ancestors 'self' https://aistudio.google.com https://makersuite.google.com https://*.google.com https://*.googleusercontent.com https://*.usercontent.goog",
-].join('; ');
 
-app.use((req: Request, res: Response, next: NextFunction) => {
+app.use((_req: Request, res: Response, next: NextFunction) => {
   res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-
-  if (req.path.startsWith('/api')) {
-    res.setHeader('X-Frame-Options', 'DENY');
-    res.setHeader('Content-Security-Policy', STRICT_CSP);
-  } else {
-    res.setHeader('Content-Security-Policy', PREVIEW_CSP);
-  }
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Content-Security-Policy', STRICT_CSP);
   next();
 });
 
 app.use('/api/auth/login', loginRateLimiter);
+app.use('/api/login', loginRateLimiter);
 app.use('/api/auth/setup-admin', loginRateLimiter);
 app.use(express.json({ limit: '1mb' }));
 
@@ -242,10 +234,12 @@ app.post('/api/auth/setup-admin', async (req: Request, res: Response) => {
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const USERNAME_REGEX = /^[a-z0-9._-]{1,64}$/;
 
-app.post('/api/auth/login', async (req: Request, res: Response) => {
+async function handleLogin(req: Request, res: Response) {
   try {
     const clientIp = extractClientIp(req);
-    const identifier = String(req.body?.identifier ?? req.body?.email ?? '')
+    const identifier = String(
+      req.body?.identifier ?? req.body?.email ?? req.body?.username ?? ''
+    )
       .trim()
       .toLowerCase();
     const password = String(req.body?.password ?? '');
@@ -260,6 +254,10 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     }
 
     if (!identifier || !password) {
+      const outcome = recordFailedLoginAttempt(clientIp, identifier);
+      if (outcome.blocked) {
+        res.setHeader('Retry-After', String(outcome.retryAfterSeconds));
+      }
       return res.status(400).json({ error: 'User ID / Email and password are required.' });
     }
 
@@ -330,7 +328,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     recordSuccessfulLogin(clientIp, identifier);
 
     const token = signSessionToken(user.id, user.email);
-    res.json({
+    return res.json({
       token,
       user: {
         id: user.id,
@@ -342,9 +340,13 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       },
     });
   } catch (err) {
-    handleRouteError(res, err, 'Authentication failed');
+    return handleRouteError(res, err, 'Authentication failed');
   }
-});
+}
+
+app.post('/api/auth/login', handleLogin);
+app.post('/api/login', handleLogin);
+app.post('/login', loginRateLimiter, handleLogin);
 
 app.get('/api/auth/me', requireAuth, (req: AuthRequest, res: Response) => {
   res.json({ user: req.authUser });
